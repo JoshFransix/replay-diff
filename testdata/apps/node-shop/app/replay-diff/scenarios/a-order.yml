@@ -1,0 +1,6 @@
+name: customer orders a product
+steps:
+  - request: GET /products
+  - request: POST /orders
+    json: { product_id: 1 }
+  - request: GET /settings

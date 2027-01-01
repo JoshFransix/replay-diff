@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -28,8 +29,26 @@ type Config struct {
 	App     App    `yaml:"app"`
 	Limits  Limits `yaml:"limits"`
 
-	Outbound []Outbound `yaml:"outbound"`
+	Services map[string]Service `yaml:"services"`
+	Outbound []Outbound         `yaml:"outbound"`
 }
+
+type Service struct {
+	Engine   string `yaml:"engine"`
+	Version  string `yaml:"version"`
+	Image    string `yaml:"image"`
+	Name     string `yaml:"name"`
+	User     string `yaml:"user"`
+	Password string `yaml:"password"`
+}
+
+// Database is a service with its defaults filled in. Host is the name the app uses.
+type Database struct {
+	Host, Image, Name, User, Password string
+}
+
+// CleanDatabase is the name of the prepared copy that scenarios start from.
+const CleanDatabase = "replay_diff_clean"
 
 // Outbound is a prepared answer for a call the app makes to another service.
 type Outbound struct {
@@ -49,6 +68,10 @@ type App struct {
 	Port  int               `yaml:"port"`
 	Ready Ready             `yaml:"ready"`
 	Env   map[string]string `yaml:"env"`
+	// Migrate runs on both sides, and on head it runs over the data of base.
+	Migrate string `yaml:"migrate"`
+	// Seed runs on base only.
+	Seed string `yaml:"seed"`
 }
 
 type Build struct {
@@ -65,6 +88,9 @@ type Limits struct {
 	Scenario time.Duration `yaml:"scenario"`
 	Run      time.Duration `yaml:"run"`
 	Memory   Bytes         `yaml:"memory"`
+	// A step is finished once the app did nothing for Quiet. Settle caps the wait.
+	Quiet  time.Duration `yaml:"quiet"`
+	Settle time.Duration `yaml:"settle"`
 }
 
 type Bytes int64
@@ -108,7 +134,7 @@ func Parse(raw []byte) (*Config, error) {
 			Build: Build{Context: ".", Dockerfile: "Dockerfile"},
 			Ready: Ready{Path: "/", Timeout: 60 * time.Second},
 		},
-		Limits: Limits{Scenario: 60 * time.Second, Run: 15 * time.Minute, Memory: 2 << 30},
+		Limits: Limits{Scenario: 60 * time.Second, Run: 15 * time.Minute, Memory: 2 << 30, Quiet: 250 * time.Millisecond, Settle: 10 * time.Second},
 	}
 	if err := yaml.NewDecoder(bytes.NewReader(raw), yaml.Strict()).Decode(c); err != nil {
 		return nil, err
@@ -123,16 +149,9 @@ func rejectPlanned(raw []byte) error {
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		return err
 	}
-	for _, key := range []string{"workers", "services", "compare", "reset"} {
+	for _, key := range []string{"workers", "compare", "reset"} {
 		if _, ok := doc[key]; ok {
 			return fmt.Errorf("%s is not supported yet, remove it to run", key)
-		}
-	}
-	if app, ok := doc["app"].(map[string]any); ok {
-		for _, key := range []string{"migrate", "seed"} {
-			if _, ok := app[key]; ok {
-				return fmt.Errorf("app.%s is not supported yet, remove it to run", key)
-			}
 		}
 	}
 	return nil
@@ -155,12 +174,75 @@ func (c *Config) validate() error {
 	case c.Limits.Scenario <= 0 || c.Limits.Run <= 0:
 		return errors.New("limits.scenario and limits.run must be above zero")
 	}
+	if c.Limits.Quiet <= 0 || c.Limits.Settle < c.Limits.Quiet {
+		return errors.New("limits.quiet must be above zero and limits.settle at least as long")
+	}
+	db, err := c.Database()
+	if err != nil {
+		return err
+	}
+	if db == nil && (c.App.Migrate != "" || c.App.Seed != "") {
+		return errors.New("app.migrate and app.seed need a database under services")
+	}
 	stubs, err := c.Stubs()
 	if err != nil {
 		return err
 	}
-	_, err = gateway.Ports(stubs)
-	return err
+	ports, err := gateway.Ports(stubs)
+	if err != nil {
+		return err
+	}
+	if _, taken := ports[gateway.PostgresPort]; taken && db != nil {
+		return fmt.Errorf("outbound port %d is used by the database", gateway.PostgresPort)
+	}
+	return nil
+}
+
+var (
+	hostName   = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`)
+	identifier = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
+	pgVersion  = regexp.MustCompile(`^(\d+)[a-z0-9.-]*$`)
+)
+
+// Database returns nil when the app has none.
+func (c *Config) Database() (*Database, error) {
+	if len(c.Services) > 1 {
+		return nil, errors.New("services can hold one database for now, other services are not supported yet")
+	}
+	for host, s := range c.Services {
+		at := "services." + host
+		if s.Engine != "postgres" {
+			return nil, fmt.Errorf("%s.engine %q is not supported yet, only postgres is", at, s.Engine)
+		}
+		if !hostName.MatchString(host) || host == "app" || host == "localhost" {
+			return nil, fmt.Errorf("%s cannot be used as a host name", at)
+		}
+		db := Database{Host: host, Image: s.Image, Name: s.Name, User: s.User, Password: s.Password}
+		if db.Image == "" {
+			m := pgVersion.FindStringSubmatch(s.Version)
+			if m == nil {
+				return nil, fmt.Errorf("%s needs a version such as \"17\", or an image", at)
+			}
+			if major, err := strconv.Atoi(m[1]); err != nil || major < 13 {
+				return nil, fmt.Errorf("%s.version is %s, 13 is the oldest that works", at, s.Version)
+			}
+			db.Image = "postgres:" + s.Version
+		}
+		for _, v := range []*string{&db.Name, &db.User, &db.Password} {
+			if *v == "" {
+				*v = "app"
+			}
+		}
+		switch db.Name {
+		case "postgres", "template0", "template1", CleanDatabase:
+			return nil, fmt.Errorf("%s.name cannot be %s, that database is used for other work", at, db.Name)
+		}
+		if !identifier.MatchString(db.Name) || !identifier.MatchString(db.User) {
+			return nil, fmt.Errorf("%s: name and user may only use lowercase letters, digits and underscores", at)
+		}
+		return &db, nil
+	}
+	return nil, nil
 }
 
 func (c *Config) Stubs() ([]gateway.Stub, error) {

@@ -100,6 +100,7 @@ func resources(t *testing.T) string {
 	filter := "label=replay-diff.run"
 	return must(t, ".", "docker", "ps", "-aq", "--filter", filter) +
 		must(t, ".", "docker", "network", "ls", "-q", "--filter", filter) +
+		must(t, ".", "docker", "volume", "ls", "-q", "--filter", filter) +
 		must(t, ".", "docker", "image", "ls", "-q", "--filter", filter)
 }
 
@@ -172,20 +173,31 @@ func TestRun(t *testing.T) {
 	}
 }
 
-// compareWithItself runs the newest commit against itself and returns what head did.
-func compareWithItself(t *testing.T, folders ...string) *trace.Trace {
+func runOnce(t *testing.T, dir, base, head string, code int) string {
 	t.Helper()
-	dir, shas := repository(t, folders)
-	out, err := exec.Command(binary, "run", "--repo", dir, "--base", shas[0], "--head", shas[0]).CombinedOutput()
+	out, err := exec.Command(binary, "run", "--repo", dir, "--base", base, "--head", head).CombinedOutput()
 	t.Logf("output:\n%s", out)
-	if code := exitCode(t, err); code != exitClean {
-		t.Fatalf("exit code %d, want %d", code, exitClean)
+	if got := exitCode(t, err); got != code {
+		t.Fatalf("exit code %d, want %d", got, code)
 	}
+	return string(out)
+}
+
+func readHead(t *testing.T, dir string) *trace.Trace {
+	t.Helper()
 	head, err := trace.ReadFile(filepath.Join(dir, ".replay-diff", "head.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return head
+}
+
+// compareWithItself runs the newest commit against itself and returns what head did.
+func compareWithItself(t *testing.T, folders ...string) *trace.Trace {
+	t.Helper()
+	dir, shas := repository(t, folders)
+	runOnce(t, dir, shas[0], shas[0], exitClean)
+	return readHead(t, dir)
 }
 
 func TestLanguagesTrustTheGateway(t *testing.T) {
@@ -225,6 +237,86 @@ func TestAppReachesOnlyTheGateway(t *testing.T) {
 			t.Errorf("%s = %q, want %q", name, got[name], want)
 		}
 	}
+	for _, s := range head.Steps {
+		if s.Name == "GET /late" && (len(s.Outside.Calls) != 1 || s.Outside.Unsettled) {
+			t.Errorf("a call made after the response was not counted under its step: %+v", s.Outside)
+		}
+	}
+}
+
+func queries(s trace.Step) map[string]int {
+	count := map[string]int{}
+	for _, q := range s.Outside.Queries {
+		count[q.SQL]++
+	}
+	return count
+}
+
+func TestPostgresSameCommit(t *testing.T) {
+	// The oldest that works and the newest, which moved its data folder.
+	for _, version := range []string{"13-alpine", "18-alpine"} {
+		t.Run(version, func(t *testing.T) {
+			dir, shas := repository(t, []string{"node-shop/app"})
+			path := filepath.Join(dir, "replay-diff.yml")
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, bytes.ReplaceAll(raw, []byte("17-alpine"), []byte(version)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			out := runOnce(t, dir, shas[0], shas[0], exitClean)
+			for _, want := range []string{"No changes found.", "2 scenarios, 4 requests."} {
+				if !strings.Contains(out, want) {
+					t.Errorf("output does not mention %q", want)
+				}
+			}
+			if strings.Contains(out, "could not answer or read") {
+				t.Error("the recorder had a problem")
+			}
+
+			steps := readHead(t, dir).Steps
+			if got := queries(steps[0]); got["select * from products order by id"] != 1 || got["select count(*)::int as n from orders where product_id = $1"] != 5 {
+				t.Errorf("product list queries = %v", got)
+			}
+			if got := queries(steps[1]); got["insert into audit (note) values ('order placed')"] != 1 || len(got) != 2 {
+				t.Errorf("order queries, one of them after the response = %v", got)
+			}
+			if got := fmt.Sprint(steps[2].Response.Body.JSON); got != "map[statement_timeout:7s]" {
+				t.Errorf("database settings were lost in the reset: %s", got)
+			}
+			if got := fmt.Sprint(steps[3].Response.Body.JSON); got != "map[orders:0]" {
+				t.Errorf("the second scenario sees data of the first: %s", got)
+			}
+			if left := resources(t); left != "" {
+				t.Errorf("left behind: %s", left)
+			}
+		})
+	}
+}
+
+func TestPostgresMigrations(t *testing.T) {
+	t.Run("new column", func(t *testing.T) {
+		dir, shas := repository(t, []string{"node-shop/app"}, []string{"node-shop/changes/add-column"})
+		out := runOnce(t, dir, shas[0], shas[1], exitClean)
+		for _, want := range []string{"1 change found", "Low. GET /products now also returns $[0].sku", "In 5 list items"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("output does not mention %q", want)
+			}
+		}
+	})
+	t.Run("broken migration", func(t *testing.T) {
+		dir, shas := repository(t, []string{"node-shop/app"}, []string{"node-shop/changes/broken-migration"})
+		out := runOnce(t, dir, shas[0], shas[1], exitFindings)
+		for _, want := range []string{`High. the app no longer starts: "node migrate.js" exited with code 1`, `the last failed query got 42P07 relation "products" already exists`, "not played"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("output does not mention %q", want)
+			}
+		}
+		if left := resources(t); left != "" {
+			t.Errorf("left behind: %s", left)
+		}
+	})
 }
 
 func TestInterruptCleansUp(t *testing.T) {

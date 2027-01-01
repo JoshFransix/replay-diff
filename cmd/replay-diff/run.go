@@ -109,7 +109,18 @@ func run(ctx context.Context, o options, stdout, stderr io.Writer) (found bool, 
 	if err != nil {
 		return false, err
 	}
-	traces, err := playAll(ctx, docker, cfg, runID, gate, versions, scenarios, stderr)
+	specs := make([]side.Spec, len(versions))
+	for i, v := range versions {
+		specs[i] = side.Spec{
+			RunID: runID, Name: v.name, Image: v.image, App: cfg.App, Memory: int64(cfg.Limits.Memory), Gateway: gate,
+			Quiet: cfg.Limits.Quiet, Settle: cfg.Limits.Settle,
+		}
+	}
+	failed, err := prepareData(ctx, docker, cfg, specs, stderr)
+	if err != nil {
+		return false, err
+	}
+	traces, err := playAll(ctx, docker, cfg, specs, versions, failed, scenarios, stderr)
 	if err != nil {
 		return false, err
 	}
@@ -183,11 +194,39 @@ func buildGateway(ctx context.Context, cfg *config.Config, runID string) (side.G
 	return g, nil
 }
 
-func playAll(ctx context.Context, docker *side.Docker, cfg *config.Config, runID string, gate side.Gateway, versions []version, scenarios []play.Scenario, stderr io.Writer) ([]*trace.Trace, error) {
+// prepareData returns a StartError when only head's migrations failed. That is a
+// finding, not a failed run.
+func prepareData(ctx context.Context, docker *side.Docker, cfg *config.Config, specs []side.Spec, stderr io.Writer) (*side.StartError, error) {
+	db, err := cfg.Database()
+	if err != nil || db == nil {
+		return nil, err
+	}
+	fmt.Fprintf(stderr, "Preparing the database with %s\n", db.Image)
+	if err := source.Pull(ctx, db.Image); err != nil {
+		return nil, err
+	}
+	err = docker.PrepareDatabases(ctx, &specs[0], &specs[1], *db)
+	var failed *side.StartError
+	if errors.As(err, &failed) && failed.Side == "head" {
+		return failed, nil
+	}
+	return nil, err
+}
+
+func playAll(ctx context.Context, docker *side.Docker, cfg *config.Config, specs []side.Spec, versions []version, failed *side.StartError, scenarios []play.Scenario, stderr io.Writer) ([]*trace.Trace, error) {
 	key := trace.NewKey()
 	traces := make([]*trace.Trace, len(versions))
 	for i, v := range versions {
 		traces[i] = &trace.Trace{Run: trace.Run{Side: v.name, Commit: v.commit}}
+	}
+	headFailed := func(e *side.StartError, scenario string) {
+		traces[1].StartFailure = &trace.StartFailure{Reason: e.Reason, Logs: e.Logs}
+		traces[1].Startups = append(traces[1].Startups, trace.Startup{
+			Scenario: scenario, Outside: trace.NewOutside(e.Activity, trace.NewScrubber(key)),
+		})
+	}
+	if failed != nil {
+		headFailed(failed, "migrations")
 	}
 	for _, s := range scenarios {
 		if f := traces[1].StartFailure; f != nil {
@@ -196,15 +235,15 @@ func playAll(ctx context.Context, docker *side.Docker, cfg *config.Config, runID
 		}
 		for i, v := range versions {
 			fmt.Fprintf(stderr, "Playing %q on %s\n", s.Name, v.name)
-			app, err := docker.Start(ctx, side.Spec{
-				RunID: runID, Name: v.name, Image: v.image, App: cfg.App, Memory: int64(cfg.Limits.Memory), Gateway: gate,
-			})
+			if db := specs[i].Database; db != nil {
+				if err := db.Reset(ctx); err != nil {
+					return nil, fmt.Errorf("reset %s: %w", v.name, err)
+				}
+			}
+			app, err := docker.Start(ctx, specs[i])
 			var failed *side.StartError
 			if errors.As(err, &failed) && v.name == "head" {
-				traces[i].StartFailure = &trace.StartFailure{Reason: failed.Reason, Logs: failed.Logs}
-				traces[i].Startups = append(traces[i].Startups, trace.Startup{
-					Scenario: s.Name, Outside: trace.NewOutside(failed.Activity, trace.NewScrubber(key)),
-				})
+				headFailed(failed, s.Name)
 				continue
 			}
 			if err != nil {

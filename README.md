@@ -2,7 +2,7 @@
 
 Runs the old and the new version of a web app, sends both the same requests and reports what changed.
 
-It is early. This version compares HTTP responses. It records outbound calls but does not compare them yet. It does not start databases or other services yet, and it does not filter out values that change on every run.
+It is early. This version compares HTTP responses. It records outbound calls and database queries but does not compare them yet. It does not filter out values that change on every run.
 
 ## Run it
 
@@ -44,6 +44,22 @@ outbound:
 
 A call without a stub gets a 502 and is listed in the report.
 
+If the app uses PostgreSQL 13 or newer, say so and it gets its own server:
+
+```yaml
+app:
+  port: 8080
+  env: { DATABASE_URL: "postgres://app:app@db:5432/app" }
+  migrate: npm run migrate
+  seed: npm run seed
+services:
+  db: { engine: postgres, version: "17" }
+```
+
+The name `db` is the host the app connects to. Name, user and password are `app` unless you set them. Use `image` in place of `version` for a build with extensions. Every scenario starts from a fresh copy of the seeded database.
+
+The data is prepared once with the old version and copied to the new one. Then the new version's migrations run over it, so `migrate` has to be safe to run again, as it is in a deployment. The new version's own seeder is not tested.
+
 Then compare your branch with the commit it started from:
 
 ```
@@ -54,9 +70,10 @@ The exit code is 0 when nothing at or above the chosen level changed, 1 when som
 
 ## Limits
 
-- The app needs a Dockerfile and has to start without a database.
+- The app needs a Dockerfile. PostgreSQL is the only service so far.
 - Request bodies are JSON. Forms and file uploads are not supported.
 - Response headers are recorded but only the content type is compared.
+- Query texts are recorded without the values bound to them.
 - Saved text values of 8 characters or more, cookies and authorization headers are hidden in the traces. Everything else is recorded as is, so use test data.
 - Apps that accept only their own certificates cannot be recorded. The report says when that happens.
 - Submodules are not supported.

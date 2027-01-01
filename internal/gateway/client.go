@@ -13,6 +13,10 @@ import (
 type Client struct {
 	Addr  string
 	Token string
+	// Quiet is how long the app must do nothing before a drain counts as complete,
+	// Settle how long to wait for that.
+	Quiet  time.Duration
+	Settle time.Duration
 }
 
 func (c Client) Ready(ctx context.Context) error {
@@ -21,12 +25,13 @@ func (c Client) Ready(ctx context.Context) error {
 	return c.do(ctx, http.MethodGet, "/ready", nil)
 }
 
-// Drain returns what was recorded since the last call and clears it.
+// Drain waits for the app to settle, then returns what was recorded since the last
+// call and clears it.
 func (c Client) Drain(ctx context.Context) (Activity, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, c.Settle+30*time.Second)
 	defer cancel()
 	var a Activity
-	if err := c.do(ctx, http.MethodPost, "/drain", &a); err != nil {
+	if err := c.do(ctx, http.MethodPost, fmt.Sprintf("/drain?quiet=%s&limit=%s", c.Quiet, c.Settle), &a); err != nil {
 		return Activity{}, fmt.Errorf("read the gateway record: %w", err)
 	}
 	return a, nil

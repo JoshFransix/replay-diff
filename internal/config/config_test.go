@@ -32,6 +32,23 @@ limits: { memory: 512m }
 	}
 }
 
+func TestDatabase(t *testing.T) {
+	for in, want := range map[string]Database{
+		"{ engine: postgres, version: 17 }":                            {"db", "postgres:17", "app", "app", "app"},
+		"{ engine: postgres, version: 17-alpine, name: shop }":         {"db", "postgres:17-alpine", "shop", "app", "app"},
+		"{ engine: postgres, image: pgvector/pgvector:pg17, user: u }": {"db", "pgvector/pgvector:pg17", "app", "u", "app"},
+	} {
+		c, err := Parse([]byte("version: 1\napp: { port: 80 }\nservices: { db: " + in + " }"))
+		if err != nil {
+			t.Errorf("%s: %v", in, err)
+			continue
+		}
+		if got, err := c.Database(); err != nil || *got != want {
+			t.Errorf("%s: got %+v, %v", in, got, err)
+		}
+	}
+}
+
 func TestStubs(t *testing.T) {
 	c, err := Parse([]byte(`
 version: 1
@@ -59,8 +76,15 @@ outbound:
 func TestParseRejects(t *testing.T) {
 	cases := map[string]struct{ yaml, want string }{
 		"unknown key":      {"version: 1\napp: { port: 80, prot: 81 }", "prot"},
-		"planned key":      {"version: 1\napp: { port: 80 }\nservices: { db: {} }", "services is not supported yet"},
-		"planned app key":  {"version: 1\napp: { port: 80, migrate: make db }", "app.migrate is not supported yet"},
+		"planned key":      {"version: 1\napp: { port: 80 }\nworkers: []", "workers is not supported yet"},
+		"other engine":     {"version: 1\napp: { port: 80 }\nservices: { cache: { engine: redis } }", "not supported yet"},
+		"old database":     {"version: 1\napp: { port: 80 }\nservices: { db: { engine: postgres, version: 12 } }", "13 is the oldest"},
+		"no version":       {"version: 1\napp: { port: 80 }\nservices: { db: { engine: postgres } }", "needs a version"},
+		"reserved name":    {"version: 1\napp: { port: 80 }\nservices: { db: { engine: postgres, version: 17, name: postgres } }", "used for other work"},
+		"unsafe name":      {"version: 1\napp: { port: 80 }\nservices: { db: { engine: postgres, version: 17, name: \"a'b\" } }", "lowercase"},
+		"migrate alone":    {"version: 1\napp: { port: 80, migrate: make db }", "need a database"},
+		"database port":    {"version: 1\napp: { port: 80 }\nservices: { db: { engine: postgres, version: 17 } }\noutbound: [{ match: GET http://a.test:5432/ }]", "used by the database"},
+		"settle too short": {"version: 1\napp: { port: 80 }\nlimits: { quiet: 2s, settle: 1s }", "limits.settle"},
 		"bad match":        {"version: 1\napp: { port: 80 }\noutbound: [{ match: api.test }]", "outbound 1: match"},
 		"two bodies":       {"version: 1\napp: { port: 80 }\noutbound: [{ match: GET http://a.test/, respond: { json: {}, text: a } }]", "not both"},
 		"gateway port":     {"version: 1\napp: { port: 80 }\noutbound: [{ match: GET http://a.test:53/ }]", "used by the gateway"},

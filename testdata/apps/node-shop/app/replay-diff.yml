@@ -1,0 +1,9 @@
+version: 1
+app:
+  port: 8080
+  ready: { path: /health, timeout: 30s }
+  env: { DATABASE_URL: "postgres://app:app@db:5432/app" }
+  migrate: node migrate.js
+  seed: node seed.js
+services:
+  db: { engine: postgres, version: 17-alpine }

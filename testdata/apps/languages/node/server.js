@@ -27,6 +27,10 @@ const routes = {
   '/unstubbed': async () => [200, { status: (await fetch('https://flags.test/all')).status }],
   '/direct': async () => [200, { reachable: await connects('1.1.1.1', 443) }],
   '/control': async () => [200, { status: (await fetch('http://flags.test:7002/drain', { method: 'POST' })).status }],
+  '/late': async () => {
+    setTimeout(() => fetch('https://flags.test/late').catch(() => {}), 100)
+    return [202, {}]
+  },
 }
 
 http.createServer(async (req, res) => {
