@@ -29,6 +29,8 @@ type Config struct {
 	Stubs []Stub `json:"stubs"`
 	// App is the address of the app on the inner network.
 	App string `json:"app"`
+	// Postgres is nil when the app has no database.
+	Postgres *Postgres `json:"postgres,omitempty"`
 	// Token keeps the app from reading or clearing the record. It can reach the
 	// control port, because both sit on the same network.
 	Token string `json:"token"`
@@ -56,6 +58,9 @@ func Run(ctx context.Context, path string) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	rec := &recorder{}
+	if c.Postgres != nil {
+		rec.own = []string{c.Postgres.Name}
+	}
 	var wg sync.WaitGroup
 	start := func(name string, serve func() error) {
 		wg.Go(func() {
@@ -81,6 +86,15 @@ func Run(ctx context.Context, path string) error {
 			l = newTLSListener(l, certs, rec)
 		}
 		start(fmt.Sprintf("port %d", port), func() error { return outbound{scheme, c.Stubs, rec}.serve(ctx, l) })
+	}
+
+	if c.Postgres != nil {
+		l, err := net.Listen("tcp", fmt.Sprintf(":%d", PostgresPort))
+		if err != nil {
+			return err
+		}
+		context.AfterFunc(ctx, func() { l.Close() })
+		start("postgres", func() error { return pgProxy{*c.Postgres, certs, rec}.serve(l) })
 	}
 
 	entry, err := net.Listen("tcp", fmt.Sprintf(":%d", EntryPort))
@@ -111,9 +125,15 @@ func Run(ctx context.Context, path string) error {
 func controlHandler(token string, rec *recorder) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ready", func(http.ResponseWriter, *http.Request) {})
-	mux.HandleFunc("POST /drain", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("POST /drain", func(w http.ResponseWriter, r *http.Request) {
+		quiet, errQuiet := time.ParseDuration(r.FormValue("quiet"))
+		limit, errLimit := time.ParseDuration(r.FormValue("limit"))
+		if err := errors.Join(errQuiet, errLimit); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(rec.drain())
+		json.NewEncoder(w).Encode(rec.drain(r.Context(), quiet, limit))
 	})
 	want := []byte("Bearer " + token)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

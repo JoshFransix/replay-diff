@@ -27,6 +27,8 @@ type outbound struct {
 }
 
 func (o outbound) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	o.rec.begin()
+	defer o.rec.end()
 	c := Call{Method: r.Method, URL: o.scheme + "://" + o.host(r.Host) + r.URL.RequestURI(), Headers: r.Header}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxCallBody+1))
 	switch {

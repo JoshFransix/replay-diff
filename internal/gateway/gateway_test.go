@@ -134,7 +134,7 @@ func TestServeDNS(t *testing.T) {
 	if err != nil || len(addrs) != 1 || addrs[0] != "127.0.0.1" {
 		t.Errorf("addrs = %v, %v", addrs, err)
 	}
-	if got := rec.drain().Lookups; len(got) != 1 || got[0] != "api.example.test" {
+	if got := rec.drain(context.Background(), 0, 0).Lookups; len(got) != 1 || got[0] != "api.example.test" {
 		t.Errorf("lookups = %v", got)
 	}
 	conn.Close()
@@ -210,7 +210,7 @@ func TestOutboundHTTPS(t *testing.T) {
 		t.Errorf("status without a stub = %d", res.StatusCode)
 	}
 
-	calls := rec.drain().Calls
+	calls := rec.drain(context.Background(), 0, 0).Calls
 	if len(calls) != 2 {
 		t.Fatalf("calls = %+v", calls)
 	}
@@ -220,7 +220,7 @@ func TestOutboundHTTPS(t *testing.T) {
 	if c := calls[1]; c.URL != "https://other.test/a?b=c" || c.Stubbed || c.Status != 502 {
 		t.Errorf("second call = %+v", c)
 	}
-	if left := rec.drain(); len(left.Calls) != 0 {
+	if left := rec.drain(context.Background(), 0, 0); len(left.Calls) != 0 {
 		t.Errorf("drain did not clear: %+v", left)
 	}
 }
@@ -232,7 +232,7 @@ func TestRefusedCertificateIsRecorded(t *testing.T) {
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if calls := rec.drain().Calls; len(calls) > 0 {
+		if calls := rec.drain(context.Background(), 0, 0).Calls; len(calls) > 0 {
 			if calls[0].URL != "https://pinned.test" || calls[0].Error == "" {
 				t.Errorf("call = %+v", calls[0])
 			}
@@ -272,10 +272,10 @@ func TestControlNeedsTheToken(t *testing.T) {
 	srv := httptest.NewServer(controlHandler("right", rec))
 	defer srv.Close()
 	addr := srv.Listener.Addr().String()
-	if _, err := (Client{addr, "wrong"}).Drain(context.Background()); err == nil {
+	if _, err := (Client{Addr: addr, Token: "wrong"}).Drain(context.Background()); err == nil {
 		t.Error("the wrong token was accepted")
 	}
-	good := Client{addr, "right"}
+	good := Client{Addr: addr, Token: "right"}
 	if err := good.Ready(context.Background()); err != nil {
 		t.Error(err)
 	}
