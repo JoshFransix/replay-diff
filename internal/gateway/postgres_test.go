@@ -163,6 +163,18 @@ func TestPostgresCloses(t *testing.T) {
 	}
 }
 
+// Batch imports send many messages before they read an answer.
+func TestManyWaitingMessagesStayFast(t *testing.T) {
+	s := signedIn(&recorder{})
+	start := time.Now()
+	for in := bytes.Repeat(sync_, 200_000); len(in) > 0; in = in[1:] {
+		s.fromApp(in[:1])
+		if time.Since(start) > 20*time.Second {
+			t.Fatalf("%d bytes still unread after %s", len(in), time.Since(start))
+		}
+	}
+}
+
 func TestFramerDropsWhatItDoesNotNeed(t *testing.T) {
 	var f framer
 	big := msg('Q', strings.Repeat("x", 3*maxSQL))

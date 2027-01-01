@@ -1,7 +1,9 @@
 package sqltext
 
 import (
+	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -23,6 +25,16 @@ func TestNormalize(t *testing.T) {
 	} {
 		if got := Normalize(in); got != want {
 			t.Errorf("%q\ngot  %q\nwant %q", in, got, want)
+		}
+	}
+}
+
+func TestNormalizeStaysFast(t *testing.T) {
+	for _, unit := range []string{"$a", "$a$", "$", "'", "\"", "/*", "--", "1e", "in (?, ", "in (1,", "(", "a ", "e'\\"} {
+		start := time.Now()
+		Normalize(strings.Repeat(unit, 200_000))
+		if took := time.Since(start); took > 10*time.Second {
+			t.Errorf("%q repeated took %s", unit, took)
 		}
 	}
 }
