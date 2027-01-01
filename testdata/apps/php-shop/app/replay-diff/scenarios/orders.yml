@@ -1,0 +1,5 @@
+name: customer orders and looks at the list
+steps:
+  - request: POST /orders
+    json: { customer_id: 1, amount: 1999 }
+  - request: GET /orders

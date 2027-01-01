@@ -33,19 +33,20 @@ func (p place) index(i int) place {
 }
 
 type jsonDiff struct {
-	request  string
+	subject
+
 	findings []finding.Finding
 }
 
 func (d *jsonDiff) add(t finding.Type, l finding.Level, at place, message, before, after string) {
 	d.findings = append(d.findings, finding.Finding{
-		Type: t, Level: l, Path: at.general, Message: d.request + " " + message, Before: before, After: after,
+		Type: t, Level: l, Path: at.general, Message: d.message("%s", message), Before: before, After: after,
 	})
 }
 
 func (d *jsonDiff) walk(at place, base, head any) {
 	if head == nil && base != nil {
-		d.add(finding.FieldNull, finding.High, at, "returns null for "+at.exact, show(base), "null")
+		d.add(finding.FieldNull, finding.High, at, d.verb+"s null for "+at.exact, show(base), "null")
 		return
 	}
 	switch b := base.(type) {
@@ -74,12 +75,12 @@ func (d *jsonDiff) objects(at place, base, head map[string]any) {
 		if h, ok := head[k]; ok {
 			d.walk(at.key(k), base[k], h)
 		} else {
-			d.add(finding.FieldMissing, finding.High, at.key(k), "no longer returns "+at.key(k).exact, show(base[k]), "missing")
+			d.add(finding.FieldMissing, finding.High, at.key(k), "no longer "+d.verb+"s "+at.key(k).exact, show(base[k]), "missing")
 		}
 	}
 	for _, k := range sortedKeys(head) {
 		if _, ok := base[k]; !ok {
-			d.add(finding.FieldAdded, finding.Low, at.key(k), "now also returns "+at.key(k).exact, "missing", show(head[k]))
+			d.add(finding.FieldAdded, finding.Low, at.key(k), "now also "+d.verb+"s "+at.key(k).exact, "missing", show(head[k]))
 		}
 	}
 }
@@ -87,7 +88,7 @@ func (d *jsonDiff) objects(at place, base, head map[string]any) {
 func (d *jsonDiff) lists(at place, base, head []any) {
 	if len(base) != len(head) {
 		d.add(finding.LengthChanged, finding.Medium, at,
-			fmt.Sprintf("returns %d items in %s, it used to return %d", len(head), at.exact, len(base)), show(base), show(head))
+			fmt.Sprintf("%ss %d items in %s, it used to %s %d", d.verb, len(head), at.exact, d.verb, len(base)), show(base), show(head))
 	}
 	for i := range min(len(base), len(head)) {
 		d.walk(at.index(i), base[i], head[i])

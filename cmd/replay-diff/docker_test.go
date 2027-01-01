@@ -307,7 +307,7 @@ func TestPostgresMigrations(t *testing.T) {
 	t.Run("new column", func(t *testing.T) {
 		dir, shas := repository(t, []string{"node-shop/app"}, []string{"node-shop/changes/add-column"})
 		out := runOnce(t, dir, shas[0], shas[1], exitClean)
-		for _, want := range []string{"1 change found", "Low. GET /products now also returns $[0].sku", "In 5 list items"} {
+		for _, want := range []string{"1 change found", "Low. GET /products now also returns $[0].sku", "In 5 places"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("output does not mention %q", want)
 			}
@@ -325,6 +325,41 @@ func TestPostgresMigrations(t *testing.T) {
 			t.Errorf("left behind: %s", left)
 		}
 	})
+}
+
+func TestSideEffects(t *testing.T) {
+	const pay = "POST https://api.payments.test/v1/charges"
+	for app, want := range map[string][]string{
+		"node-shop": {
+			"4 changes found",
+			"High. POST /orders no longer sends $.currency in its call to " + pay,
+			"High. POST /orders sends 2 emails to ana@example.test, it used to send 1",
+			"Medium. GET /products runs a new query 5 times",
+			"Medium. POST /orders changed the value of $.amount in its call to " + pay,
+		},
+		"php-shop": {
+			"5 changes found",
+			"High. POST /orders no longer sends $.currency in its call to " + pay,
+			"High. POST /orders sends 2 emails to customer1@example.test, it used to send 1",
+			"Medium. POST /orders changed the value of $.amount in its call to " + pay,
+			"Medium. GET /orders runs a new query 5 times",
+			"Low. GET /orders runs different queries",
+		},
+	} {
+		t.Run(app, func(t *testing.T) {
+			t.Parallel()
+			dir, shas := repository(t, []string{app + "/app"}, []string{app + "/changes/side-effects"})
+			out := runOnce(t, dir, shas[0], shas[1], exitFindings)
+			for _, w := range want {
+				if !strings.Contains(out, w) {
+					t.Errorf("output does not mention %q", w)
+				}
+			}
+			if out := runOnce(t, dir, shas[1], shas[1], exitClean); !strings.Contains(out, "No changes found.") || strings.Contains(out, "could not answer or read") {
+				t.Error("the same commit twice is not clean")
+			}
+		})
+	}
 }
 
 func TestInterruptCleansUp(t *testing.T) {

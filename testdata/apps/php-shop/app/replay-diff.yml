@@ -1,0 +1,14 @@
+version: 1
+app:
+  port: 8080
+  ready: { path: /health, timeout: 30s }
+  env:
+    DATABASE_DSN: pgsql:host=db;dbname=app;user=app;password=app
+    MAILER_DSN: smtp://shop:secret@smtp.example.test:587
+  migrate: php84 migrate.php
+  seed: php84 seed.php
+outbound:
+  - match: POST https://api.payments.test/v1/charges
+    respond: { status: 201, json: { id: ch_test } }
+services:
+  db: { engine: postgres, version: 17-alpine }

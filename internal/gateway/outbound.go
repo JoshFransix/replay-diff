@@ -28,7 +28,7 @@ type outbound struct {
 
 func (o outbound) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c := Call{Method: r.Method, URL: o.scheme + "://" + o.host(r.Host) + r.URL.RequestURI(), Headers: r.Header}
-	if !o.rec.isBackground(callKey(c.Method, c.URL)) {
+	if !o.rec.isBackground(CallKey(c.Method, c.URL)) {
 		o.rec.begin()
 		defer o.rec.end()
 	}

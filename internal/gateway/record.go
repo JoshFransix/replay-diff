@@ -49,7 +49,8 @@ type Query struct {
 
 func queryKey(sql string) string { return sqltext.Normalize(sql) }
 
-func callKey(method, url string) string {
+// CallKey names a call without its query, which often holds values that change.
+func CallKey(method, url string) string {
 	address, _, _ := strings.Cut(url, "?")
 	return method + " " + address
 }
@@ -103,7 +104,7 @@ func (r *recorder) note(key string, store func(background bool)) {
 }
 
 func (r *recorder) call(c Call) {
-	r.note(callKey(c.Method, c.URL), func(b bool) {
+	r.note(CallKey(c.Method, c.URL), func(b bool) {
 		c.Background = b
 		r.now.Calls = append(r.now.Calls, c)
 	})
@@ -206,7 +207,7 @@ func (r *recorder) learn(ctx context.Context, quiet, limit, watch time.Duration)
 		r.now.Queries[i].Background = r.background[queryKey(q.SQL)]
 	}
 	for i, c := range r.now.Calls {
-		r.now.Calls[i].Background = r.background[callKey(c.Method, c.URL)]
+		r.now.Calls[i].Background = r.background[CallKey(c.Method, c.URL)]
 	}
 	return slices.Sorted(maps.Keys(r.background))
 }

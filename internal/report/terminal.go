@@ -23,7 +23,7 @@ func Terminal(w io.Writer, r *compare.Result) error {
 		level := f.Level.String()
 		fmt.Fprintf(&b, "\n%d. %s. %s\n", i+1, strings.ToUpper(level[:1])+level[1:], clean(f.Message))
 		if f.Places > 1 {
-			fmt.Fprintf(&b, "   In %d list items, the first one is shown\n", f.Places)
+			fmt.Fprintf(&b, "   In %d places, the first one is shown\n", f.Places)
 		}
 		evidence(&b, "Before", f.Before)
 		evidence(&b, "After", f.After)

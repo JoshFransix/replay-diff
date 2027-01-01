@@ -27,6 +27,11 @@ async function placeOrder(req) {
   let text = ''
   for await (const chunk of req) text += chunk
   const { rows } = await db.query('insert into orders (product_id) values ($1) returning id', [JSON.parse(text).product_id])
+  await fetch('https://api.payments.test/v1/charges', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ order: rows[0].id, amount: 1999, currency: 'eur' }),
+  })
   await mail.sendMail({
     from: 'shop@example.test',
     to: 'ana@example.test',

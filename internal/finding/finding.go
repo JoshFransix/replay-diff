@@ -46,6 +46,13 @@ const (
 	FieldAdded    Type = "field_added"
 	ValueChanged  Type = "value_changed"
 	LengthChanged Type = "length_changed"
+
+	QueryCount     Type = "query_count"
+	QueryFailed    Type = "query_failed"
+	QueriesChanged Type = "queries_changed"
+	WritesChanged  Type = "writes_changed"
+	CallCount      Type = "call_count"
+	MailCount      Type = "mail_count"
 )
 
 type Finding struct {
@@ -54,12 +61,13 @@ type Finding struct {
 	Scenario string
 	Step     int
 	Request  string
-	// Path is the place in the body, with list positions replaced by *.
+	// Path is where the change is: a place in a body with list positions replaced by *,
+	// a query, a call or a recipient.
 	Path    string
 	Message string
 	Before  string
 	After   string
-	// Places counts how many list items share this finding.
+	// Places counts how many times the same finding came up in this step.
 	Places int
 }
 
