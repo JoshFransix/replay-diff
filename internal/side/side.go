@@ -374,11 +374,22 @@ func (s *Side) startError(ctx context.Context, spec Spec, reason string) error {
 	if err != nil {
 		return err
 	}
-	return &StartError{Side: spec.Name, Reason: reason, Logs: s.docker.logs(ctx, s.app), Activity: activity}
+	return &StartError{Side: spec.Name, Reason: reason, Logs: explain(activity.Queries, s.docker.logs(ctx, s.app)), Activity: activity}
+}
+
+// explain puts the last failed query above the logs. Some runtimes print so much after
+// an error that the reason itself is cut off.
+func explain(queries []gateway.Query, logs string) string {
+	for _, q := range slices.Backward(queries) {
+		if q.Error != "" {
+			return strings.TrimSpace("the last failed query got " + q.Error + "\n" + logs)
+		}
+	}
+	return logs
 }
 
 func (d *Docker) logs(ctx context.Context, id string) string {
-	raw, err := d.api.ContainerLogs(ctx, id, client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true, Tail: "20"})
+	raw, err := d.api.ContainerLogs(ctx, id, client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true, Tail: "60"})
 	if err != nil {
 		return "its logs could not be read: " + err.Error()
 	}

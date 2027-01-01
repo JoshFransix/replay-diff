@@ -308,7 +308,7 @@ func TestPostgresMigrations(t *testing.T) {
 	t.Run("broken migration", func(t *testing.T) {
 		dir, shas := repository(t, []string{"node-shop/app"}, []string{"node-shop/changes/broken-migration"})
 		out := runOnce(t, dir, shas[0], shas[1], exitFindings)
-		for _, want := range []string{`High. the app no longer starts: "node migrate.js" exited with code 1`, "already exists", "not played"} {
+		for _, want := range []string{`High. the app no longer starts: "node migrate.js" exited with code 1`, `the last failed query got 42P07 relation "products" already exists`, "not played"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("output does not mention %q", want)
 			}

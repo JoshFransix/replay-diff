@@ -29,6 +29,16 @@ func TestEnvironmentKeepsExistingLists(t *testing.T) {
 	}
 }
 
+func TestExplain(t *testing.T) {
+	ok, bad := gateway.Query{SQL: "a"}, gateway.Query{SQL: "b", Error: "42P07 relation exists"}
+	if got := explain([]gateway.Query{bad, ok}, "stack"); got != "the last failed query got 42P07 relation exists\nstack" {
+		t.Errorf("got %q", got)
+	}
+	if got := explain([]gateway.Query{ok}, "stack"); got != "stack" {
+		t.Errorf("got %q", got)
+	}
+}
+
 func TestArchiveHoldsTheTrustFiles(t *testing.T) {
 	ca, err := gateway.NewCA()
 	if err != nil {
