@@ -8,8 +8,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/JoshFransix/replay-diff/internal/compare"
@@ -185,6 +187,10 @@ func buildGateway(ctx context.Context, cfg *config.Config, runID string) (side.G
 	if g.Stubs, err = cfg.Stubs(); err != nil {
 		return g, err
 	}
+	if g.MailPorts, err = cfg.MailPorts(); err != nil {
+		return g, err
+	}
+	g.Services = slices.Sorted(maps.Keys(cfg.Services))
 	if g.CA, err = gateway.NewCA(); err != nil {
 		return g, err
 	}
@@ -228,7 +234,7 @@ func playAll(ctx context.Context, docker *side.Docker, cfg *config.Config, specs
 	if failed != nil {
 		headFailed(failed, "migrations")
 	}
-	for _, s := range scenarios {
+	for n, s := range scenarios {
 		if f := traces[1].StartFailure; f != nil {
 			f.NotPlayed = append(f.NotPlayed, s.Name)
 			continue
@@ -248,6 +254,12 @@ func playAll(ctx context.Context, docker *side.Docker, cfg *config.Config, specs
 			}
 			if err != nil {
 				return nil, err
+			}
+			if n == 0 && cfg.Limits.Idle > 0 {
+				if specs[i].Background, err = app.Record.Learn(ctx, cfg.Limits.Idle); err != nil {
+					return nil, err
+				}
+				traces[i].Run.Background = specs[i].Background
 			}
 			played, err := play.Play(ctx, s, app.Target, app.Record, cfg.Limits.Scenario, key)
 			if err != nil {

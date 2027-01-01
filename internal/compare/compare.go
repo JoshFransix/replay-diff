@@ -3,6 +3,7 @@ package compare
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/JoshFransix/replay-diff/internal/finding"
 	"github.com/JoshFransix/replay-diff/internal/trace"
@@ -16,6 +17,8 @@ type Result struct {
 	NotTested  []string
 	// Unseen lists traffic to other services that we could not answer or read.
 	Unseen []string
+	// Background lists work left out because the app also does it when idle.
+	Background []string
 }
 
 // Traces compares two recorded sides. An error means the base side cannot serve as a
@@ -74,6 +77,7 @@ func Traces(base, head *trace.Trace) (*Result, error) {
 	}
 	r.Scenarios = len(scenarios)
 	r.Unseen = unseen(base, head)
+	r.Background = slices.Compact(slices.Sorted(slices.Values(slices.Concat(base.Run.Background, head.Run.Background))))
 	r.Findings = finding.Group(found)
 	return r, nil
 }

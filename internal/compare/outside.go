@@ -52,6 +52,11 @@ func gaps(t *trace.Trace) []string {
 	}
 	called := map[string]bool{}
 	for _, o := range all {
+		for _, m := range o.Mails {
+			called[m.Host] = true
+		}
+	}
+	for _, o := range all {
 		for _, c := range o.Calls {
 			// The query often holds values that change, and a stub does not need it.
 			address, _, _ := strings.Cut(trace.SameSaved(c.URL), "?")

@@ -64,6 +64,8 @@ type Spec struct {
 	Gateway Gateway
 	// Quiet and Settle say when a step counts as finished.
 	Quiet, Settle time.Duration
+	// Background is what this side was seen doing while idle.
+	Background []string
 	// Database is nil when the app has none.
 	Database *Database
 }
@@ -72,9 +74,12 @@ func (s Spec) name() string { return fmt.Sprintf("%s-%s-%s", config.Tool, s.RunI
 
 // Gateway is equal on both sides, down to the certificate authority.
 type Gateway struct {
-	Image string
-	CA    gateway.CA
-	Stubs []gateway.Stub
+	Image     string
+	CA        gateway.CA
+	Stubs     []gateway.Stub
+	MailPorts []int
+	// Services are the names the app knows our services by.
+	Services []string
 }
 
 // Side is one version of the app on a network where it can reach only its gateway.
@@ -170,6 +175,8 @@ func (s *Side) startGateway(ctx context.Context, spec Spec, inner, outer string)
 		CA: spec.Gateway.CA, Stubs: spec.Gateway.Stubs, Token: token,
 		App:      fmt.Sprintf("%s:%d", hostname, spec.App.Port),
 		Postgres: spec.Database.forGateway(),
+
+		MailPorts: spec.Gateway.MailPorts, Services: spec.Gateway.Services, Background: spec.Background,
 	})
 	if err != nil {
 		return err
@@ -250,6 +257,8 @@ func (s *Side) appContainer(ctx context.Context, spec Spec) (o client.ContainerC
 			Image:    spec.Image,
 			Env:      environment(fromImage, spec.App.Env),
 			Labels:   map[string]string{label: spec.RunID},
+			// A health check in the image would call the app at moments of its own.
+			Healthcheck: &container.HealthConfig{Test: []string{"NONE"}},
 		},
 		HostConfig: &container.HostConfig{
 			Resources: container.Resources{Memory: spec.Memory},

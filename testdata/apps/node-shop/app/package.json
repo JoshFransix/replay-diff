@@ -2,6 +2,7 @@
   "name": "node-shop",
   "private": true,
   "dependencies": {
+    "nodemailer": "7",
     "pg": "8"
   }
 }

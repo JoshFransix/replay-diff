@@ -17,7 +17,8 @@ func TestTerminal(t *testing.T) {
 	err := Terminal(&b, &compare.Result{
 		Base: "4f2a91c0000", Head: "8be03d70000", Scenarios: 1, Compared: 3,
 		Findings: []finding.Finding{f}, NotTested: []string{"orders, step 4"},
-		Unseen: []string{"GET https://api.test/ has no stub and got a 502, on both sides"},
+		Unseen:     []string{"GET https://api.test/ has no stub and got a 502, on both sides"},
+		Background: []string{"select * from jobs"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -37,6 +38,9 @@ Not tested
 
 What the recorder could not answer or read
 - GET https://api.test/ has no stub and got a 502, on both sides
+
+Background work, left out of the comparison
+- select * from jobs
 `
 	if b.String() != want {
 		t.Errorf("got\n%s\nwant\n%s", b.String(), want)

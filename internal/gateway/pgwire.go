@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,6 +62,9 @@ type pgItem struct {
 	portal *pgPortal
 	rows   int64
 	err    string
+	// counts is false for background queries and for messages that run nothing. Those
+	// do not hold up a step.
+	counts bool
 }
 
 // pgSession follows one connection. It works on copies of the bytes, so a mistake here
@@ -111,7 +115,7 @@ func (s *pgSession) follow(f *framer, p []byte, emit func(byte, []byte)) {
 		s.pending = nil
 		s.rec.problem("a PostgreSQL connection could not be read, its later queries are missing from the record")
 	}
-	s.setBusy(!s.stopped && (!s.signedIn || len(s.pending) > 0))
+	s.setBusy(!s.stopped && (!s.signedIn || slices.ContainsFunc(s.pending, func(i pgItem) bool { return i.counts })))
 }
 
 func (s *pgSession) appMessage(kind byte, body []byte) {
@@ -150,6 +154,7 @@ func (s *pgSession) appMessage(kind byte, body []byte) {
 	default:
 		return
 	}
+	item.counts = kind == 'F' || item.sql != "" && !s.rec.isBackground(queryKey(item.sql))
 	s.pending = append(s.pending, item)
 }
 

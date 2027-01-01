@@ -2,7 +2,9 @@ version: 1
 app:
   port: 8080
   ready: { path: /health, timeout: 30s }
-  env: { DATABASE_URL: "postgres://app:app@db:5432/app" }
+  env:
+    DATABASE_URL: postgres://app:app@db:5432/app
+    SMTP_URL: smtp://shop:secret@smtp.example.test:587
   migrate: node migrate.js
   seed: node seed.js
 services:
