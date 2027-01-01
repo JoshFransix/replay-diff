@@ -3,3 +3,5 @@ steps:
   - request: GET /unstubbed
   - request: GET /direct
   - request: GET /control
+  - request: GET /late
+  - request: GET /health

@@ -50,8 +50,11 @@ type Startup struct {
 
 // Outside is what the app did towards other services.
 type Outside struct {
-	Calls   []Call   `json:"calls,omitempty"`
-	Lookups []string `json:"lookups,omitempty"`
+	Calls     []Call          `json:"calls,omitempty"`
+	Queries   []gateway.Query `json:"queries,omitempty"`
+	Lookups   []string        `json:"lookups,omitempty"`
+	Problems  []string        `json:"problems,omitempty"`
+	Unsettled bool            `json:"unsettled,omitempty"`
 }
 
 type Call struct {
@@ -65,7 +68,13 @@ type Call struct {
 }
 
 func NewOutside(a gateway.Activity, s *Scrubber) Outside {
-	out := Outside{}
+	out := Outside{Unsettled: a.Unsettled}
+	for _, p := range a.Problems {
+		out.Problems = append(out.Problems, s.Text(p))
+	}
+	for _, q := range a.Queries {
+		out.Queries = append(out.Queries, gateway.Query{SQL: s.Text(q.SQL), Rows: q.Rows, Error: s.Text(q.Error)})
+	}
 	for _, name := range a.Lookups {
 		out.Lookups = append(out.Lookups, s.Text(name))
 	}

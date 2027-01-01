@@ -1,0 +1,7 @@
+{
+  "name": "node-shop",
+  "private": true,
+  "dependencies": {
+    "pg": "8"
+  }
+}

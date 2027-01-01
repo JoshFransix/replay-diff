@@ -62,7 +62,13 @@ type Spec struct {
 	// Memory is the limit in bytes. It must be equal on both sides.
 	Memory  int64
 	Gateway Gateway
+	// Quiet and Settle say when a step counts as finished.
+	Quiet, Settle time.Duration
+	// Database is nil when the app has none.
+	Database *Database
 }
+
+func (s Spec) name() string { return fmt.Sprintf("%s-%s-%s", config.Tool, s.RunID, s.Name) }
 
 // Gateway is equal on both sides, down to the certificate authority.
 type Gateway struct {
@@ -111,9 +117,33 @@ func (e *StartError) Error() string {
 // each scenario is what resets files and memory. After a StartError nothing is left
 // behind. After any other error the run is over and Cleanup removes the rest.
 func (d *Docker) Start(ctx context.Context, s Spec) (*Side, error) {
+	side, err := d.open(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	options, files, err := side.appContainer(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	if side.app, err = side.run(ctx, options, files); err != nil {
+		return nil, fmt.Errorf("start the %s container: %w", s.Name, err)
+	}
+	if err := side.waitReady(ctx, s); err != nil {
+		var failed *StartError
+		if errors.As(err, &failed) {
+			if e := side.Stop(ctx); e != nil {
+				return nil, e
+			}
+		}
+		return nil, err
+	}
+	return side, nil
+}
+
+// open creates the networks and the gateway, everything but the app itself.
+func (d *Docker) open(ctx context.Context, s Spec) (*Side, error) {
 	side := &Side{docker: d}
-	name := fmt.Sprintf("%s-%s-%s", config.Tool, s.RunID, s.Name)
-	inner, outer := name+"-inner", name+"-outer"
+	inner, outer := s.name()+"-inner", s.name()+"-outer"
 	// The app joins only the inner network, which has no way out. The gateway also
 	// joins the outer one, because Docker cannot publish ports from an internal network.
 	for _, n := range []struct {
@@ -128,47 +158,38 @@ func (d *Docker) Start(ctx context.Context, s Spec) (*Side, error) {
 		}
 		side.networks = append(side.networks, created.ID)
 	}
-	if err := side.startGateway(ctx, s, name, inner, outer); err != nil {
+	if err := side.startGateway(ctx, s, inner, outer); err != nil {
 		return nil, fmt.Errorf("start the %s gateway: %w", s.Name, err)
-	}
-	if err := side.startApp(ctx, s, name, inner); err != nil {
-		return nil, err
-	}
-	if err := side.waitReady(ctx, s); err != nil {
-		var failed *StartError
-		if errors.As(err, &failed) {
-			if e := side.Stop(ctx); e != nil {
-				return nil, e
-			}
-		}
-		return nil, err
 	}
 	return side, nil
 }
 
-func (s *Side) startGateway(ctx context.Context, spec Spec, name, inner, outer string) error {
+func (s *Side) startGateway(ctx context.Context, spec Spec, inner, outer string) error {
 	token := rand.Text()
 	settings, err := json.Marshal(gateway.Config{
 		CA: spec.Gateway.CA, Stubs: spec.Gateway.Stubs, Token: token,
-		App: fmt.Sprintf("%s:%d", hostname, spec.App.Port),
+		App:      fmt.Sprintf("%s:%d", hostname, spec.App.Port),
+		Postgres: spec.Database.forGateway(),
 	})
 	if err != nil {
 		return err
 	}
 	entry, control := tcp(gateway.EntryPort), tcp(gateway.ControlPort)
+	joined := map[string]*network.EndpointSettings{inner: {}, outer: {}}
+	if spec.Database != nil {
+		joined[spec.Database.network] = &network.EndpointSettings{}
+	}
 	local := []network.PortBinding{{HostIP: netip.MustParseAddr("127.0.0.1")}}
 	id, err := s.run(ctx, client.ContainerCreateOptions{
-		Name: name + "-gateway",
+		Name: spec.name() + "-gateway",
 		Config: &container.Config{
 			Image:        spec.Gateway.Image,
 			Cmd:          []string{"gateway", gateway.ConfigPath},
 			ExposedPorts: network.PortSet{entry: {}, control: {}},
 			Labels:       map[string]string{label: spec.RunID},
 		},
-		HostConfig: &container.HostConfig{PortBindings: network.PortMap{entry: local, control: local}},
-		NetworkingConfig: &network.NetworkingConfig{
-			EndpointsConfig: map[string]*network.EndpointSettings{inner: {}, outer: {}},
-		},
+		HostConfig:       &container.HostConfig{PortBindings: network.PortMap{entry: local, control: local}},
+		NetworkingConfig: &network.NetworkingConfig{EndpointsConfig: joined},
 	}, map[string][]byte{gateway.ConfigPath: settings})
 	if err != nil {
 		return err
@@ -183,13 +204,13 @@ func (s *Side) startGateway(ctx context.Context, spec Spec, name, inner, outer s
 		}
 		c := got.Container
 		if c.State != nil && !c.State.Running {
-			return fmt.Errorf("it exited with code %d\n%s", c.State.ExitCode, s.logs(ctx, id))
+			return fmt.Errorf("it exited with code %d\n%s", c.State.ExitCode, s.docker.logs(ctx, id))
 		}
 		entryAddr, entryOK := published(c, entry)
 		controlAddr, controlOK := published(c, control)
 		if entryOK && controlOK {
 			s.Target = play.Target{Addr: entryAddr, Port: spec.App.Port}
-			s.Record = gateway.Client{Addr: controlAddr, Token: token}
+			s.Record = gateway.Client{Addr: controlAddr, Token: token, Quiet: spec.Quiet, Settle: spec.Settle}
 			if s.Record.Ready(wait) == nil {
 				end := c.NetworkSettings.Networks[inner]
 				if end == nil || !end.IPAddress.IsValid() {
@@ -204,27 +225,26 @@ func (s *Side) startGateway(ctx context.Context, spec Spec, name, inner, outer s
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return fmt.Errorf("it did not answer within %s\n%s", gatewayTimeout, s.logs(ctx, id))
+			return fmt.Errorf("it did not answer within %s\n%s", gatewayTimeout, s.docker.logs(ctx, id))
 		case <-time.After(pollInterval):
 		}
 	}
 }
 
-func (s *Side) startApp(ctx context.Context, spec Spec, name, inner string) error {
+func (s *Side) appContainer(ctx context.Context, spec Spec) (o client.ContainerCreateOptions, files map[string][]byte, err error) {
 	image, err := s.docker.api.ImageInspect(ctx, spec.Image)
 	if err != nil {
-		return fmt.Errorf("inspect the %s image: %w", spec.Name, err)
+		return o, nil, fmt.Errorf("inspect the %s image: %w", spec.Name, err)
 	}
 	var fromImage []string
 	if image.Config != nil {
 		fromImage = image.Config.Env
 	}
-	files, err := trustFiles(spec.Gateway.CA)
-	if err != nil {
-		return err
+	if files, err = trustFiles(spec.Gateway.CA); err != nil {
+		return o, nil, err
 	}
-	s.app, err = s.run(ctx, client.ContainerCreateOptions{
-		Name: name + "-app",
+	return client.ContainerCreateOptions{
+		Name: spec.name() + "-app",
 		Config: &container.Config{
 			Hostname: hostname,
 			Image:    spec.Image,
@@ -238,13 +258,9 @@ func (s *Side) startApp(ctx context.Context, spec Spec, name, inner string) erro
 			DNSSearch: []string{"."},
 		},
 		NetworkingConfig: &network.NetworkingConfig{
-			EndpointsConfig: map[string]*network.EndpointSettings{inner: {Aliases: []string{hostname}}},
+			EndpointsConfig: map[string]*network.EndpointSettings{spec.name() + "-inner": {Aliases: []string{hostname}}},
 		},
-	}, files)
-	if err != nil {
-		return fmt.Errorf("start the %s container: %w", spec.Name, err)
-	}
-	return nil
+	}, files, nil
 }
 
 func (s *Side) run(ctx context.Context, o client.ContainerCreateOptions, files map[string][]byte) (string, error) {
@@ -351,15 +367,18 @@ func probe(ctx context.Context, t play.Target, path string) (int, error) {
 }
 
 func (s *Side) startError(ctx context.Context, spec Spec, reason string) error {
-	activity, err := s.Record.Drain(ctx)
+	// The app is gone or stuck, so there is nothing to wait for.
+	record := s.Record
+	record.Quiet, record.Settle = 0, 0
+	activity, err := record.Drain(ctx)
 	if err != nil {
 		return err
 	}
-	return &StartError{Side: spec.Name, Reason: reason, Logs: s.logs(ctx, s.app), Activity: activity}
+	return &StartError{Side: spec.Name, Reason: reason, Logs: s.docker.logs(ctx, s.app), Activity: activity}
 }
 
-func (s *Side) logs(ctx context.Context, id string) string {
-	raw, err := s.docker.api.ContainerLogs(ctx, id, client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true, Tail: "20"})
+func (d *Docker) logs(ctx context.Context, id string) string {
+	raw, err := d.api.ContainerLogs(ctx, id, client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true, Tail: "20"})
 	if err != nil {
 		return "its logs could not be read: " + err.Error()
 	}
@@ -400,6 +419,12 @@ func (d *Docker) Cleanup(ctx context.Context, runID string) error {
 	errs = append(errs, err)
 	for _, n := range networks.Items {
 		_, err := d.api.NetworkRemove(ctx, n.ID, client.NetworkRemoveOptions{})
+		errs = append(errs, err)
+	}
+	volumes, err := d.api.VolumeList(ctx, client.VolumeListOptions{Filters: byRun})
+	errs = append(errs, err)
+	for _, v := range volumes.Items {
+		_, err := d.api.VolumeRemove(ctx, v.Name, client.VolumeRemoveOptions{Force: true})
 		errs = append(errs, err)
 	}
 	images, err := d.api.ImageList(ctx, client.ImageListOptions{Filters: byRun})

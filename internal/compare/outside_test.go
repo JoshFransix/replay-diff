@@ -18,6 +18,9 @@ func TestUnseen(t *testing.T) {
 	head.Steps[0].Outside = trace.Outside{
 		Lookups: []string{"pinned.test"},
 		Calls:   []trace.Call{{URL: "https://pinned.test", Error: "the secure connection failed"}},
+
+		Problems:  []string{"PostgreSQL refused a connection"},
+		Unsettled: true,
 	}
 	r, err := Traces(base, head)
 	if err != nil {
@@ -26,6 +29,8 @@ func TestUnseen(t *testing.T) {
 	want := []string{
 		"GET https://flags.test/all has no stub and got a 502, on both sides",
 		"redis was looked up but no call was seen (if it serves HTTP on its own port, add a stub with that port), only on base",
+		"PostgreSQL refused a connection, only on head",
+		"orders, step 1 was still busy when the wait ran out, some of its work may be counted under the next step, only on head",
 		"https://pinned.test: the secure connection failed, only on head",
 	}
 	if !reflect.DeepEqual(r.Unseen, want) {

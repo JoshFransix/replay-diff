@@ -1,6 +1,7 @@
 package compare
 
 import (
+	"fmt"
 	"net/url"
 	"slices"
 	"strings"
@@ -27,20 +28,29 @@ func unseen(base, head *trace.Trace) []string {
 }
 
 func gaps(t *trace.Trace) []string {
-	var all []trace.Outside
-	for _, s := range t.Startups {
-		all = append(all, s.Outside)
-	}
-	for _, s := range t.Steps {
-		all = append(all, s.Outside)
-	}
-	called := map[string]bool{}
 	var out []string
 	add := func(g string) {
 		if !slices.Contains(out, g) {
 			out = append(out, g)
 		}
 	}
+	var all []trace.Outside
+	collect := func(o trace.Outside, where string) {
+		all = append(all, o)
+		for _, p := range o.Problems {
+			add(p)
+		}
+		if o.Unsettled {
+			add(where + " was still busy when the wait ran out, some of its work may be counted under the next step")
+		}
+	}
+	for _, s := range t.Startups {
+		collect(s.Outside, s.Scenario+", startup")
+	}
+	for _, s := range t.Steps {
+		collect(s.Outside, fmt.Sprintf("%s, step %d", s.Scenario, s.Index))
+	}
+	called := map[string]bool{}
 	for _, o := range all {
 		for _, c := range o.Calls {
 			// The query often holds values that change, and a stub does not need it.

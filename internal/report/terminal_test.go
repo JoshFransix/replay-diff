@@ -35,7 +35,7 @@ func TestTerminal(t *testing.T) {
 Not tested
 - orders, step 4
 
-Outside calls we could not answer or read
+What the recorder could not answer or read
 - GET https://api.test/ has no stub and got a 502, on both sides
 `
 	if b.String() != want {

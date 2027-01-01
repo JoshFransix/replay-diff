@@ -36,6 +36,17 @@ jobs:
       - run: docker version
       - run: go test -tags docker -count=1 -v -run 'TestRun|TestInterrupt|TestApp' ./cmd/replay-diff
 
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go test -tags docker -count=1 -v -run TestPostgres ./cmd/replay-diff
+      - run: go test -run xxx -fuzz FuzzPGSession -fuzztime 30s ./internal/gateway
+
   languages:
     runs-on: ubuntu-latest
     timeout-minutes: 15

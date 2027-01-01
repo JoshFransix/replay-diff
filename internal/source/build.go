@@ -42,6 +42,21 @@ func Build(ctx context.Context, i Image) error {
 	return nil
 }
 
+// Pull fetches an image unless it is already here.
+func Pull(ctx context.Context, image string) error {
+	if exec.CommandContext(ctx, "docker", "image", "inspect", image).Run() == nil {
+		return nil
+	}
+	out, err := exec.CommandContext(ctx, "docker", "pull", "--quiet", image).CombinedOutput()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return fmt.Errorf("pull %s: %w\n%s", image, err, tail(string(out), 10))
+	}
+	return nil
+}
+
 func tail(s string, n int) string {
 	lines := strings.Split(strings.TrimSpace(s), "\n")
 	return strings.Join(lines[max(0, len(lines)-n):], "\n")

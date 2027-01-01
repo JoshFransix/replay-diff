@@ -24,6 +24,7 @@ func TestRoundTrip(t *testing.T) {
 		}},
 		Startups: []Startup{{Scenario: "orders", Outside: NewOutside(gateway.Activity{
 			Lookups: []string{"api.test"},
+			Queries: []gateway.Query{{SQL: "select 1", Rows: 1}},
 			Calls:   []gateway.Call{{Method: "GET", URL: "https://api.test/", Headers: http.Header{"Authorization": {"x"}}, Status: 502}},
 		}, s)}},
 		StartFailure: &StartFailure{Reason: "exited with code 1", NotPlayed: []string{"other"}},

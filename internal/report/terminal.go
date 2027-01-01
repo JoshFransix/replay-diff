@@ -39,7 +39,7 @@ func Terminal(w io.Writer, r *compare.Result) error {
 		}
 	}
 	if len(r.Unseen) > 0 {
-		b.WriteString("\nOutside calls we could not answer or read\n")
+		b.WriteString("\nWhat the recorder could not answer or read\n")
 		for _, n := range r.Unseen {
 			fmt.Fprintf(&b, "- %s\n", clean(n))
 		}
