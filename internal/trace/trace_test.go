@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/JoshFransix/replay-diff/internal/gateway"
 )
 
 func TestRoundTrip(t *testing.T) {
@@ -20,7 +22,11 @@ func TestRoundTrip(t *testing.T) {
 				Body:   NewBody([]byte(`{"id": 9007199254740993, "html": "<b>", "none": null}`), "application/json; charset=utf-8", s),
 			},
 		}},
-		StartFailure: &StartFailure{Reason: "exited with code 1"},
+		Startups: []Startup{{Scenario: "orders", Outside: NewOutside(gateway.Activity{
+			Lookups: []string{"api.test"},
+			Calls:   []gateway.Call{{Method: "GET", URL: "https://api.test/", Headers: http.Header{"Authorization": {"x"}}, Status: 502}},
+		}, s)}},
+		StartFailure: &StartFailure{Reason: "exited with code 1", NotPlayed: []string{"other"}},
 	}
 	var buf bytes.Buffer
 	if err := Write(&buf, want); err != nil {

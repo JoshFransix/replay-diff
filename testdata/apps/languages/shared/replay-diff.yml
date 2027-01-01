@@ -1,0 +1,7 @@
+version: 1
+app:
+  port: 8080
+  ready: { path: /health, timeout: 90s }
+outbound:
+  - match: POST https://api.payments.test/v1/charges
+    respond: { status: 201, json: { id: ch_test } }

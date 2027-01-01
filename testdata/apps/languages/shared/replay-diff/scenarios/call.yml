@@ -1,0 +1,3 @@
+name: app calls a payment service
+steps:
+  - request: GET /call

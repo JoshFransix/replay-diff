@@ -1,11 +1,15 @@
 package side
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -18,6 +22,7 @@ import (
 	"github.com/moby/moby/client"
 
 	"github.com/JoshFransix/replay-diff/internal/config"
+	"github.com/JoshFransix/replay-diff/internal/gateway"
 	"github.com/JoshFransix/replay-diff/internal/play"
 )
 
@@ -25,6 +30,8 @@ const (
 	label        = "replay-diff.run"
 	hostname     = "app"
 	pollInterval = 250 * time.Millisecond
+
+	gatewayTimeout = 20 * time.Second
 )
 
 type Docker struct{ api *client.Client }
@@ -53,14 +60,26 @@ type Spec struct {
 	Image string
 	App   config.App
 	// Memory is the limit in bytes. It must be equal on both sides.
-	Memory int64
+	Memory  int64
+	Gateway Gateway
 }
 
+// Gateway is equal on both sides, down to the certificate authority.
+type Gateway struct {
+	Image string
+	CA    gateway.CA
+	Stubs []gateway.Stub
+}
+
+// Side is one version of the app on a network where it can reach only its gateway.
 type Side struct {
-	Target    play.Target
-	docker    *Docker
-	container string
-	network   string
+	Target     play.Target
+	Record     gateway.Client
+	docker     *Docker
+	app        string
+	gatewayIP  netip.Addr
+	containers []string
+	networks   []string
 }
 
 // StartError means the container ran but the app never became ready.
@@ -68,57 +87,54 @@ type StartError struct {
 	Side   string
 	Reason string
 	Logs   string
+	// Activity is what the app did before it failed. A call without a stub is a
+	// common reason for not starting.
+	Activity gateway.Activity
 }
 
 func (e *StartError) Error() string {
 	msg := fmt.Sprintf("the %s app did not start: %s", e.Side, e.Reason)
+	for _, c := range e.Activity.Calls {
+		if c.Error != "" {
+			msg += fmt.Sprintf("\nbefore that, %s: %s", c.URL, c.Error)
+		} else if !c.Stubbed {
+			msg += fmt.Sprintf("\nbefore that, it called %s %s, which has no stub", c.Method, c.URL)
+		}
+	}
 	if e.Logs != "" {
 		msg += "\n" + e.Logs
 	}
 	return msg
 }
 
-// Start creates a fresh network and container and waits for the app. Starting again
-// for each scenario is what resets files and memory. After a StartError nothing is left
+// Start creates fresh networks and containers and waits for the app. Starting again for
+// each scenario is what resets files and memory. After a StartError nothing is left
 // behind. After any other error the run is over and Cleanup removes the rest.
 func (d *Docker) Start(ctx context.Context, s Spec) (*Side, error) {
-	labels := map[string]string{label: s.RunID}
+	side := &Side{docker: d}
 	name := fmt.Sprintf("%s-%s-%s", config.Tool, s.RunID, s.Name)
-	net, err := d.api.NetworkCreate(ctx, name, client.NetworkCreateOptions{Driver: "bridge", Labels: labels})
-	if err != nil {
-		return nil, fmt.Errorf("create the %s network: %w", s.Name, err)
+	inner, outer := name+"-inner", name+"-outer"
+	// The app joins only the inner network, which has no way out. The gateway also
+	// joins the outer one, because Docker cannot publish ports from an internal network.
+	for _, n := range []struct {
+		name     string
+		internal bool
+	}{{inner, true}, {outer, false}} {
+		created, err := d.api.NetworkCreate(ctx, n.name, client.NetworkCreateOptions{
+			Driver: "bridge", Internal: n.internal, Labels: map[string]string{label: s.RunID},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("create the %s network: %w", s.Name, err)
+		}
+		side.networks = append(side.networks, created.ID)
 	}
-	side := &Side{docker: d, network: net.ID}
-
-	port, ok := network.PortFrom(uint16(s.App.Port), network.TCP)
-	if !ok {
-		return nil, fmt.Errorf("port %d is not valid", s.App.Port)
+	if err := side.startGateway(ctx, s, name, inner, outer); err != nil {
+		return nil, fmt.Errorf("start the %s gateway: %w", s.Name, err)
 	}
-	created, err := d.api.ContainerCreate(ctx, client.ContainerCreateOptions{
-		Name: name + "-app",
-		Config: &container.Config{
-			Hostname:     hostname,
-			Image:        s.Image,
-			Env:          environment(s.App.Env),
-			ExposedPorts: network.PortSet{port: {}},
-			Labels:       labels,
-		},
-		HostConfig: &container.HostConfig{
-			PortBindings: network.PortMap{port: {{HostIP: netip.MustParseAddr("127.0.0.1")}}},
-			Resources:    container.Resources{Memory: s.Memory},
-		},
-		NetworkingConfig: &network.NetworkingConfig{
-			EndpointsConfig: map[string]*network.EndpointSettings{name: {Aliases: []string{hostname}}},
-		},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("create the %s container: %w", s.Name, err)
+	if err := side.startApp(ctx, s, name, inner); err != nil {
+		return nil, err
 	}
-	side.container = created.ID
-	if _, err := d.api.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
-		return nil, fmt.Errorf("start the %s container: %w", s.Name, err)
-	}
-	if err := side.waitReady(ctx, s, port); err != nil {
+	if err := side.waitReady(ctx, s); err != nil {
 		var failed *StartError
 		if errors.As(err, &failed) {
 			if e := side.Stop(ctx); e != nil {
@@ -130,12 +146,150 @@ func (d *Docker) Start(ctx context.Context, s Spec) (*Side, error) {
 	return side, nil
 }
 
-func (s *Side) waitReady(ctx context.Context, spec Spec, port network.Port) error {
+func (s *Side) startGateway(ctx context.Context, spec Spec, name, inner, outer string) error {
+	token := rand.Text()
+	settings, err := json.Marshal(gateway.Config{
+		CA: spec.Gateway.CA, Stubs: spec.Gateway.Stubs, Token: token,
+		App: fmt.Sprintf("%s:%d", hostname, spec.App.Port),
+	})
+	if err != nil {
+		return err
+	}
+	entry, control := tcp(gateway.EntryPort), tcp(gateway.ControlPort)
+	local := []network.PortBinding{{HostIP: netip.MustParseAddr("127.0.0.1")}}
+	id, err := s.run(ctx, client.ContainerCreateOptions{
+		Name: name + "-gateway",
+		Config: &container.Config{
+			Image:        spec.Gateway.Image,
+			Cmd:          []string{"gateway", gateway.ConfigPath},
+			ExposedPorts: network.PortSet{entry: {}, control: {}},
+			Labels:       map[string]string{label: spec.RunID},
+		},
+		HostConfig: &container.HostConfig{PortBindings: network.PortMap{entry: local, control: local}},
+		NetworkingConfig: &network.NetworkingConfig{
+			EndpointsConfig: map[string]*network.EndpointSettings{inner: {}, outer: {}},
+		},
+	}, map[string][]byte{gateway.ConfigPath: settings})
+	if err != nil {
+		return err
+	}
+
+	wait, cancel := context.WithTimeout(ctx, gatewayTimeout)
+	defer cancel()
+	for {
+		got, err := s.docker.api.ContainerInspect(wait, id, client.ContainerInspectOptions{})
+		if err != nil {
+			return err
+		}
+		c := got.Container
+		if c.State != nil && !c.State.Running {
+			return fmt.Errorf("it exited with code %d\n%s", c.State.ExitCode, s.logs(ctx, id))
+		}
+		entryAddr, entryOK := published(c, entry)
+		controlAddr, controlOK := published(c, control)
+		if entryOK && controlOK {
+			s.Target = play.Target{Addr: entryAddr, Port: spec.App.Port}
+			s.Record = gateway.Client{Addr: controlAddr, Token: token}
+			if s.Record.Ready(wait) == nil {
+				end := c.NetworkSettings.Networks[inner]
+				if end == nil || !end.IPAddress.IsValid() {
+					return errors.New("it has no address on the inner network")
+				}
+				s.gatewayIP = end.IPAddress
+				return nil
+			}
+		}
+		select {
+		case <-wait.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("it did not answer within %s\n%s", gatewayTimeout, s.logs(ctx, id))
+		case <-time.After(pollInterval):
+		}
+	}
+}
+
+func (s *Side) startApp(ctx context.Context, spec Spec, name, inner string) error {
+	image, err := s.docker.api.ImageInspect(ctx, spec.Image)
+	if err != nil {
+		return fmt.Errorf("inspect the %s image: %w", spec.Name, err)
+	}
+	var fromImage []string
+	if image.Config != nil {
+		fromImage = image.Config.Env
+	}
+	files, err := trustFiles(spec.Gateway.CA)
+	if err != nil {
+		return err
+	}
+	s.app, err = s.run(ctx, client.ContainerCreateOptions{
+		Name: name + "-app",
+		Config: &container.Config{
+			Hostname: hostname,
+			Image:    spec.Image,
+			Env:      environment(fromImage, spec.App.Env),
+			Labels:   map[string]string{label: spec.RunID},
+		},
+		HostConfig: &container.HostConfig{
+			Resources: container.Resources{Memory: spec.Memory},
+			DNS:       []netip.Addr{s.gatewayIP},
+			// Without this the search domains of the host leak in.
+			DNSSearch: []string{"."},
+		},
+		NetworkingConfig: &network.NetworkingConfig{
+			EndpointsConfig: map[string]*network.EndpointSettings{inner: {Aliases: []string{hostname}}},
+		},
+	}, files)
+	if err != nil {
+		return fmt.Errorf("start the %s container: %w", spec.Name, err)
+	}
+	return nil
+}
+
+func (s *Side) run(ctx context.Context, o client.ContainerCreateOptions, files map[string][]byte) (string, error) {
+	created, err := s.docker.api.ContainerCreate(ctx, o)
+	if err != nil {
+		return "", err
+	}
+	s.containers = append(s.containers, created.ID)
+	content, err := archive(files)
+	if err != nil {
+		return "", err
+	}
+	if _, err := s.docker.api.CopyToContainer(ctx, created.ID, client.CopyToContainerOptions{DestinationPath: "/", Content: content}); err != nil {
+		return "", fmt.Errorf("copy files: %w", err)
+	}
+	_, err = s.docker.api.ContainerStart(ctx, created.ID, client.ContainerStartOptions{})
+	return created.ID, err
+}
+
+func archive(files map[string][]byte) (io.Reader, error) {
+	var b bytes.Buffer
+	w := tar.NewWriter(&b)
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		h := &tar.Header{Name: strings.TrimPrefix(name, "/"), Mode: 0o644, Size: int64(len(files[name]))}
+		if err := w.WriteHeader(h); err != nil {
+			return nil, err
+		}
+		if _, err := w.Write(files[name]); err != nil {
+			return nil, err
+		}
+	}
+	return &b, w.Close()
+}
+
+func tcp(port uint16) network.Port {
+	p, _ := network.PortFrom(port, network.TCP)
+	return p
+}
+
+func (s *Side) waitReady(ctx context.Context, spec Spec) error {
 	wait, cancel := context.WithTimeout(ctx, spec.App.Ready.Timeout)
 	defer cancel()
 	last := "nothing answered"
 	for {
-		got, err := s.docker.api.ContainerInspect(wait, s.container, client.ContainerInspectOptions{})
+		got, err := s.docker.api.ContainerInspect(wait, s.app, client.ContainerInspectOptions{})
 		if err != nil && wait.Err() == nil {
 			return fmt.Errorf("inspect the %s container: %w", spec.Name, err)
 		}
@@ -147,15 +301,12 @@ func (s *Side) waitReady(ctx context.Context, spec Spec, port network.Port) erro
 				}
 				return s.startError(ctx, spec, reason)
 			}
-			if addr, ok := published(got.Container, port); ok {
-				s.Target = play.Target{Addr: addr, Port: spec.App.Port}
-				status, err := probe(wait, s.Target, spec.App.Ready.Path)
-				if err == nil && status < 400 {
-					return nil
-				}
-				if err == nil {
-					last = fmt.Sprintf("the last answer was status %d", status)
-				}
+			status, err := probe(wait, s.Target, spec.App.Ready.Path)
+			if err == nil && status < 400 {
+				return nil
+			}
+			if err == nil {
+				last = fmt.Sprintf("the last answer was status %d", status)
 			}
 		}
 		select {
@@ -200,28 +351,36 @@ func probe(ctx context.Context, t play.Target, path string) (int, error) {
 }
 
 func (s *Side) startError(ctx context.Context, spec Spec, reason string) error {
-	e := &StartError{Side: spec.Name, Reason: reason}
-	logs, err := s.docker.api.ContainerLogs(ctx, s.container, client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true, Tail: "20"})
+	activity, err := s.Record.Drain(ctx)
 	if err != nil {
-		e.Logs = "its logs could not be read: " + err.Error()
-		return e
+		return err
 	}
-	defer logs.Close()
+	return &StartError{Side: spec.Name, Reason: reason, Logs: s.logs(ctx, s.app), Activity: activity}
+}
+
+func (s *Side) logs(ctx context.Context, id string) string {
+	raw, err := s.docker.api.ContainerLogs(ctx, id, client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true, Tail: "20"})
+	if err != nil {
+		return "its logs could not be read: " + err.Error()
+	}
+	defer raw.Close()
 	var out bytes.Buffer
-	if _, err := stdcopy.StdCopy(&out, &out, io.LimitReader(logs, 64<<10)); err != nil && out.Len() == 0 {
-		e.Logs = "its logs could not be read: " + err.Error()
-		return e
+	if _, err := stdcopy.StdCopy(&out, &out, io.LimitReader(raw, 64<<10)); err != nil && out.Len() == 0 {
+		return "its logs could not be read: " + err.Error()
 	}
-	e.Logs = strings.TrimSpace(out.String())
-	return e
+	return strings.TrimSpace(out.String())
 }
 
 func (s *Side) Stop(ctx context.Context) error {
-	if _, err := s.docker.api.ContainerRemove(ctx, s.container, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true}); err != nil {
-		return fmt.Errorf("remove container: %w", err)
+	for _, id := range slices.Backward(s.containers) {
+		if _, err := s.docker.api.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true}); err != nil {
+			return fmt.Errorf("remove container: %w", err)
+		}
 	}
-	if _, err := s.docker.api.NetworkRemove(ctx, s.network, client.NetworkRemoveOptions{}); err != nil {
-		return fmt.Errorf("remove network: %w", err)
+	for _, id := range s.networks {
+		if _, err := s.docker.api.NetworkRemove(ctx, id, client.NetworkRemoveOptions{}); err != nil {
+			return fmt.Errorf("remove network: %w", err)
+		}
 	}
 	return nil
 }
@@ -250,13 +409,4 @@ func (d *Docker) Cleanup(ctx context.Context, runID string) error {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
-}
-
-func environment(env map[string]string) []string {
-	out := make([]string, 0, len(env))
-	for k, v := range env {
-		out = append(out, k+"="+v)
-	}
-	slices.Sort(out)
-	return out
 }

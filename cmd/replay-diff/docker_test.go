@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,9 +13,17 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/JoshFransix/replay-diff/internal/trace"
 )
 
-const fixture = "../../testdata/apps/node-orders"
+const (
+	fixtures = "../../testdata/apps"
+	orders   = "node-orders/app"
+	dropped  = "node-orders/changes/drop-customer"
+	crashing = "node-orders/changes/crash-on-start"
+	slow     = "node-orders/changes/slow-start"
+)
 
 var binary string
 
@@ -24,7 +33,9 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	binary = filepath.Join(dir, "replay-diff")
-	if out, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
+	build := exec.Command("go", "build", "-o", binary, ".")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
 		panic(string(out))
 	}
 	code := m.Run()
@@ -43,26 +54,25 @@ func must(t *testing.T, dir, name string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// repository creates a clone with one commit per named change, each on top of the last.
-func repository(t *testing.T, changes ...string) (dir string, commits []string) {
+// repository creates a clone with one commit per entry. Each commit copies its folders
+// over the files of the one before.
+func repository(t *testing.T, commits ...[]string) (dir string, shas []string) {
 	t.Helper()
 	dir = t.TempDir()
 	must(t, dir, "git", "init", "-q", "-b", "main")
 	must(t, dir, "git", "config", "user.name", "Test")
 	must(t, dir, "git", "config", "user.email", "test@example.test")
-	for _, change := range changes {
-		from := filepath.Join(fixture, "app")
-		if change != "app" {
-			from = filepath.Join(fixture, "changes", change)
-		}
-		if err := copyOver(dir, from); err != nil {
-			t.Fatal(err)
+	for _, folders := range commits {
+		for _, from := range folders {
+			if err := copyOver(dir, filepath.Join(fixtures, from)); err != nil {
+				t.Fatal(err)
+			}
 		}
 		must(t, dir, "git", "add", "-A")
-		must(t, dir, "git", "commit", "-q", "-m", change)
-		commits = append(commits, must(t, dir, "git", "rev-parse", "HEAD"))
+		must(t, dir, "git", "commit", "-q", "-m", strings.Join(folders, ", "))
+		shas = append(shas, must(t, dir, "git", "rev-parse", "HEAD"))
 	}
-	return dir, commits
+	return dir, shas
 }
 
 func copyOver(to, from string) error {
@@ -107,13 +117,13 @@ func exitCode(t *testing.T, err error) int {
 
 func TestRun(t *testing.T) {
 	cases := map[string]struct {
-		changes []string
+		commits [][]string
 		same    bool
 		code    int
 		want    []string
 	}{
 		"removed field": {
-			changes: []string{"app", "drop-customer"}, code: exitFindings,
+			commits: [][]string{{orders}, {dropped}}, code: exitFindings,
 			want: []string{
 				"2 changes found",
 				"High. POST /api/orders no longer returns $.data.customer",
@@ -122,21 +132,21 @@ func TestRun(t *testing.T) {
 			},
 		},
 		"same commit": {
-			changes: []string{"app"}, same: true, code: exitClean,
+			commits: [][]string{{orders}}, same: true, code: exitClean,
 			want: []string{"2 scenarios, 4 requests.", "No changes found."},
 		},
 		"head does not start": {
-			changes: []string{"app", "crash-on-start"}, code: exitFindings,
-			want: []string{"High. the app no longer starts: the container exited with code 1", "missing setting PAYMENT_KEY"},
+			commits: [][]string{{orders}, {crashing}}, code: exitFindings,
+			want: []string{"High. the app no longer starts: the container exited with code 1", "missing setting PAYMENT_KEY", "signed out visitor is refused: not played"},
 		},
 		"base does not start": {
-			changes: []string{"app", "crash-on-start", "app"}, code: exitFailed,
+			commits: [][]string{{orders}, {crashing}, {orders}}, code: exitFailed,
 			want: []string{"the base app did not start", "missing setting PAYMENT_KEY"},
 		},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			dir, commits := repository(t, c.changes...)
+			dir, commits := repository(t, c.commits...)
 			head := commits[len(commits)-1]
 			base := head
 			if !c.same {
@@ -162,8 +172,63 @@ func TestRun(t *testing.T) {
 	}
 }
 
+// compareWithItself runs the newest commit against itself and returns what head did.
+func compareWithItself(t *testing.T, folders ...string) *trace.Trace {
+	t.Helper()
+	dir, shas := repository(t, folders)
+	out, err := exec.Command(binary, "run", "--repo", dir, "--base", shas[0], "--head", shas[0]).CombinedOutput()
+	t.Logf("output:\n%s", out)
+	if code := exitCode(t, err); code != exitClean {
+		t.Fatalf("exit code %d, want %d", code, exitClean)
+	}
+	head, err := trace.ReadFile(filepath.Join(dir, ".replay-diff", "head.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return head
+}
+
+func TestLanguagesTrustTheGateway(t *testing.T) {
+	for _, language := range []string{"node", "php", "python", "go", "java", "csharp"} {
+		t.Run(language, func(t *testing.T) {
+			t.Parallel()
+			step := compareWithItself(t, "languages/shared", "languages/"+language).Steps[0]
+			if step.Response.Status != 201 {
+				t.Errorf("the app answered %d: %+v", step.Response.Status, step.Response.Body)
+			}
+			if len(step.Outside.Calls) != 1 {
+				t.Fatalf("calls = %+v", step.Outside.Calls)
+			}
+			c := step.Outside.Calls[0]
+			body, _ := c.Body.JSON.(map[string]any)
+			if c.URL != "https://api.payments.test/v1/charges" || !c.Stubbed || fmt.Sprint(body["amount"]) != "100" {
+				t.Errorf("call = %+v", c)
+			}
+		})
+	}
+}
+
+func TestAppReachesOnlyTheGateway(t *testing.T) {
+	head := compareWithItself(t, "languages/shared", "languages/node", "isolation")
+	got := map[string]string{}
+	for _, s := range head.Steps {
+		if s.Response != nil {
+			got[s.Name] = fmt.Sprint(s.Response.Body.JSON)
+		}
+	}
+	for name, want := range map[string]string{
+		"GET /unstubbed": "map[status:502]",
+		"GET /direct":    "map[reachable:false]",
+		"GET /control":   "map[status:403]",
+	} {
+		if got[name] != want {
+			t.Errorf("%s = %q, want %q", name, got[name], want)
+		}
+	}
+}
+
 func TestInterruptCleansUp(t *testing.T) {
-	dir, commits := repository(t, "app", "slow-start")
+	dir, commits := repository(t, []string{orders}, []string{slow})
 	cmd := exec.Command(binary, "run", "--repo", dir, "--base", commits[1], "--head", commits[1])
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out

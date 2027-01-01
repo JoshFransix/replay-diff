@@ -13,6 +13,8 @@ import (
 	"os"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/JoshFransix/replay-diff/internal/gateway"
 )
 
 const Schema = 1
@@ -21,6 +23,7 @@ const maxText = 64 << 10
 
 type Trace struct {
 	Run          Run
+	Startups     []Startup
 	Steps        []Step
 	StartFailure *StartFailure
 }
@@ -35,6 +38,44 @@ type Run struct {
 type StartFailure struct {
 	Reason string `json:"reason"`
 	Logs   string `json:"logs,omitempty"`
+	// NotPlayed names the scenarios that were given up because of this.
+	NotPlayed []string `json:"not_played,omitempty"`
+}
+
+// Startup is what the app did while it started, before the first step.
+type Startup struct {
+	Scenario string  `json:"scenario"`
+	Outside  Outside `json:"outside"`
+}
+
+// Outside is what the app did towards other services.
+type Outside struct {
+	Calls   []Call   `json:"calls,omitempty"`
+	Lookups []string `json:"lookups,omitempty"`
+}
+
+type Call struct {
+	Method  string              `json:"method,omitempty"`
+	URL     string              `json:"url"`
+	Headers map[string][]string `json:"headers,omitempty"`
+	Body    Body                `json:"body"`
+	Status  int                 `json:"status,omitempty"`
+	Stubbed bool                `json:"stubbed,omitempty"`
+	Error   string              `json:"error,omitempty"`
+}
+
+func NewOutside(a gateway.Activity, s *Scrubber) Outside {
+	out := Outside{}
+	for _, name := range a.Lookups {
+		out.Lookups = append(out.Lookups, s.Text(name))
+	}
+	for _, c := range a.Calls {
+		out.Calls = append(out.Calls, Call{
+			Method: c.Method, URL: s.Text(c.URL), Headers: s.Headers(c.Headers),
+			Body: NewBody(c.Body, c.Headers.Get("Content-Type"), s), Status: c.Status, Stubbed: c.Stubbed, Error: s.Text(c.Error),
+		})
+	}
+	return out
 }
 
 type Step struct {
@@ -47,6 +88,7 @@ type Step struct {
 	Response   *Response `json:"response,omitempty"`
 	Error      string    `json:"error,omitempty"`
 	Skipped    string    `json:"skipped,omitempty"`
+	Outside    Outside   `json:"outside"`
 	DurationMS int64     `json:"duration_ms"`
 }
 
@@ -123,6 +165,7 @@ func DecodeJSON(raw []byte) (any, error) {
 type line struct {
 	Type         string        `json:"type"`
 	Run          *Run          `json:"run,omitempty"`
+	Startup      *Startup      `json:"startup,omitempty"`
 	Step         *Step         `json:"step,omitempty"`
 	StartFailure *StartFailure `json:"start_failure,omitempty"`
 }
@@ -134,6 +177,11 @@ func Write(w io.Writer, t *Trace) error {
 	run.Schema = Schema
 	if err := e.Encode(line{Type: "run", Run: &run}); err != nil {
 		return err
+	}
+	for i := range t.Startups {
+		if err := e.Encode(line{Type: "startup", Startup: &t.Startups[i]}); err != nil {
+			return err
+		}
 	}
 	for i := range t.Steps {
 		if err := e.Encode(line{Type: "step", Step: &t.Steps[i]}); err != nil {
@@ -168,6 +216,8 @@ func Read(r io.Reader) (*Trace, error) {
 			continue
 		}
 		switch {
+		case l.Type == "startup" && l.Startup != nil:
+			t.Startups = append(t.Startups, *l.Startup)
 		case l.Type == "step" && l.Step != nil:
 			t.Steps = append(t.Steps, *l.Step)
 		case l.Type == "start_failure" && l.StartFailure != nil:

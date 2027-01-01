@@ -15,6 +15,7 @@ import (
 	"github.com/JoshFransix/replay-diff/internal/compare"
 	"github.com/JoshFransix/replay-diff/internal/config"
 	"github.com/JoshFransix/replay-diff/internal/finding"
+	"github.com/JoshFransix/replay-diff/internal/gateway"
 	"github.com/JoshFransix/replay-diff/internal/play"
 	"github.com/JoshFransix/replay-diff/internal/report"
 	"github.com/JoshFransix/replay-diff/internal/side"
@@ -104,7 +105,11 @@ func run(ctx context.Context, o options, stdout, stderr io.Writer) (found bool, 
 	if err := build(ctx, repo, cfg, runID, versions, stderr); err != nil {
 		return false, err
 	}
-	traces, err := playAll(ctx, docker, cfg, runID, versions, scenarios, stderr)
+	gate, err := buildGateway(ctx, cfg, runID)
+	if err != nil {
+		return false, err
+	}
+	traces, err := playAll(ctx, docker, cfg, runID, gate, versions, scenarios, stderr)
 	if err != nil {
 		return false, err
 	}
@@ -163,32 +168,54 @@ func build(ctx context.Context, repo *source.Repo, cfg *config.Config, runID str
 	return nil
 }
 
-func playAll(ctx context.Context, docker *side.Docker, cfg *config.Config, runID string, versions []version, scenarios []play.Scenario, stderr io.Writer) ([]*trace.Trace, error) {
+func buildGateway(ctx context.Context, cfg *config.Config, runID string) (side.Gateway, error) {
+	g := side.Gateway{Image: side.ImageTag(runID, "gateway")}
+	var err error
+	if g.Stubs, err = cfg.Stubs(); err != nil {
+		return g, err
+	}
+	if g.CA, err = gateway.NewCA(); err != nil {
+		return g, err
+	}
+	if err := source.BuildGateway(ctx, g.Image, side.Label(runID)); err != nil {
+		return g, fmt.Errorf("build the gateway: %w", err)
+	}
+	return g, nil
+}
+
+func playAll(ctx context.Context, docker *side.Docker, cfg *config.Config, runID string, gate side.Gateway, versions []version, scenarios []play.Scenario, stderr io.Writer) ([]*trace.Trace, error) {
 	key := trace.NewKey()
 	traces := make([]*trace.Trace, len(versions))
 	for i, v := range versions {
 		traces[i] = &trace.Trace{Run: trace.Run{Side: v.name, Commit: v.commit}}
 	}
 	for _, s := range scenarios {
+		if f := traces[1].StartFailure; f != nil {
+			f.NotPlayed = append(f.NotPlayed, s.Name)
+			continue
+		}
 		for i, v := range versions {
-			if traces[i].StartFailure != nil {
-				continue
-			}
 			fmt.Fprintf(stderr, "Playing %q on %s\n", s.Name, v.name)
-			app, err := docker.Start(ctx, side.Spec{RunID: runID, Name: v.name, Image: v.image, App: cfg.App, Memory: int64(cfg.Limits.Memory)})
+			app, err := docker.Start(ctx, side.Spec{
+				RunID: runID, Name: v.name, Image: v.image, App: cfg.App, Memory: int64(cfg.Limits.Memory), Gateway: gate,
+			})
 			var failed *side.StartError
 			if errors.As(err, &failed) && v.name == "head" {
 				traces[i].StartFailure = &trace.StartFailure{Reason: failed.Reason, Logs: failed.Logs}
+				traces[i].Startups = append(traces[i].Startups, trace.Startup{
+					Scenario: s.Name, Outside: trace.NewOutside(failed.Activity, trace.NewScrubber(key)),
+				})
 				continue
 			}
 			if err != nil {
 				return nil, err
 			}
-			steps, err := play.Play(ctx, s, app.Target, cfg.Limits.Scenario, key)
+			played, err := play.Play(ctx, s, app.Target, app.Record, cfg.Limits.Scenario, key)
 			if err != nil {
 				return nil, err
 			}
-			traces[i].Steps = append(traces[i].Steps, steps...)
+			traces[i].Startups = append(traces[i].Startups, played.Startup)
+			traces[i].Steps = append(traces[i].Steps, played.Steps...)
 			if err := app.Stop(ctx); err != nil {
 				return nil, err
 			}

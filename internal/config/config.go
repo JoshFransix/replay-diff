@@ -2,9 +2,11 @@ package config
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -12,6 +14,8 @@ import (
 	"time"
 
 	"github.com/goccy/go-yaml"
+
+	"github.com/JoshFransix/replay-diff/internal/gateway"
 )
 
 const (
@@ -23,6 +27,21 @@ type Config struct {
 	Version int    `yaml:"version"`
 	App     App    `yaml:"app"`
 	Limits  Limits `yaml:"limits"`
+
+	Outbound []Outbound `yaml:"outbound"`
+}
+
+// Outbound is a prepared answer for a call the app makes to another service.
+type Outbound struct {
+	Match   string  `yaml:"match"`
+	Respond Respond `yaml:"respond"`
+}
+
+type Respond struct {
+	Status  int               `yaml:"status"`
+	Headers map[string]string `yaml:"headers"`
+	JSON    any               `yaml:"json"`
+	Text    string            `yaml:"text"`
 }
 
 type App struct {
@@ -104,7 +123,7 @@ func rejectPlanned(raw []byte) error {
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		return err
 	}
-	for _, key := range []string{"workers", "services", "outbound", "compare", "reset"} {
+	for _, key := range []string{"workers", "services", "compare", "reset"} {
 		if _, ok := doc[key]; ok {
 			return fmt.Errorf("%s is not supported yet, remove it to run", key)
 		}
@@ -136,5 +155,42 @@ func (c *Config) validate() error {
 	case c.Limits.Scenario <= 0 || c.Limits.Run <= 0:
 		return errors.New("limits.scenario and limits.run must be above zero")
 	}
-	return nil
+	stubs, err := c.Stubs()
+	if err != nil {
+		return err
+	}
+	_, err = gateway.Ports(stubs)
+	return err
+}
+
+func (c *Config) Stubs() ([]gateway.Stub, error) {
+	stubs := make([]gateway.Stub, len(c.Outbound))
+	for i, o := range c.Outbound {
+		s, err := gateway.ParseMatch(o.Match)
+		if err != nil {
+			return nil, fmt.Errorf("outbound %d: %w", i+1, err)
+		}
+		r := o.Respond
+		if r.JSON != nil && r.Text != "" {
+			return nil, fmt.Errorf("outbound %d: respond takes json or text, not both", i+1)
+		}
+		if r.Status == 0 {
+			r.Status = 200
+		}
+		if r.Status < 200 || r.Status > 599 {
+			return nil, fmt.Errorf("outbound %d: status %d must be between 200 and 599", i+1, r.Status)
+		}
+		s.Status, s.Body, s.Headers = r.Status, []byte(r.Text), map[string]string{}
+		if r.JSON != nil {
+			if s.Body, err = json.Marshal(r.JSON); err != nil {
+				return nil, fmt.Errorf("outbound %d: %w", i+1, err)
+			}
+			s.Headers["Content-Type"] = "application/json"
+		}
+		for k, v := range r.Headers {
+			s.Headers[http.CanonicalHeaderKey(k)] = v
+		}
+		stubs[i] = s
+	}
+	return stubs, nil
 }
