@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/JoshFransix/replay-diff/internal/gateway"
 	"github.com/JoshFransix/replay-diff/internal/trace"
 )
 
@@ -28,6 +29,41 @@ steps:
   - request: POST /api/refunds
     json: { order: "{{order_id}}", note: "order {{order_id}}" }
 `
+
+type silent struct{}
+
+func (silent) Drain(context.Context) (gateway.Activity, error) { return gateway.Activity{}, nil }
+
+type scripted []gateway.Activity
+
+func (s *scripted) Drain(context.Context) (gateway.Activity, error) {
+	next := (*s)[0]
+	*s = (*s)[1:]
+	return next, nil
+}
+
+func TestPlayAssignsCallsToSteps(t *testing.T) {
+	const token = "saved-in-step-two"
+	target := serve(t, func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintf(w, `{"token":%q}`, token) })
+	call := func(url string) gateway.Activity {
+		return gateway.Activity{Calls: []gateway.Call{{Method: "GET", URL: url}}}
+	}
+	rec := &scripted{call("https://a.test/start"), call("https://a.test/one"), call("https://a.test/two?t=" + token)}
+	s := parse(t, "name: x\nsteps:\n  - request: GET /1\n  - request: GET /2\n    save: { token: $.token }")
+	got, err := Play(context.Background(), s, target, rec, 10*time.Second, trace.NewKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u := got.Startup.Outside.Calls[0].URL; u != "https://a.test/start" {
+		t.Errorf("startup call = %s", u)
+	}
+	if u := got.Steps[0].Outside.Calls[0].URL; u != "https://a.test/one" {
+		t.Errorf("first step call = %s", u)
+	}
+	if u := trace.SameSaved(got.Steps[1].Outside.Calls[0].URL); u != "https://a.test/two?t=[saved:token]" {
+		t.Errorf("second step call = %s", u)
+	}
+}
 
 func parse(t *testing.T, text string) Scenario {
 	t.Helper()
@@ -79,10 +115,11 @@ func TestPlayCarriesSavedValuesAndHidesThem(t *testing.T) {
 		}
 	})
 
-	steps, err := Play(context.Background(), parse(t, orders), target, 10*time.Second, trace.NewKey())
+	played, err := Play(context.Background(), parse(t, orders), target, silent{}, 10*time.Second, trace.NewKey())
 	if err != nil {
 		t.Fatal(err)
 	}
+	steps := played.Steps
 	if want := `{"note":"order 7","order":7}`; refund != want {
 		t.Errorf("refund body = %s, want %s", refund, want)
 	}
@@ -107,10 +144,11 @@ func TestPlayCarriesSavedValuesAndHidesThem(t *testing.T) {
 
 func TestPlaySkipsStepsThatNeedAMissingValue(t *testing.T) {
 	target := serve(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) })
-	steps, err := Play(context.Background(), parse(t, orders), target, 10*time.Second, trace.NewKey())
+	played, err := Play(context.Background(), parse(t, orders), target, silent{}, 10*time.Second, trace.NewKey())
 	if err != nil {
 		t.Fatal(err)
 	}
+	steps := played.Steps
 	if steps[0].Response.Status != 500 || steps[0].Skipped != "" {
 		t.Errorf("first step = %+v", steps[0])
 	}
@@ -121,10 +159,11 @@ func TestPlaySkipsStepsThatNeedAMissingValue(t *testing.T) {
 
 func TestPlayRecordsACrash(t *testing.T) {
 	target := serve(t, func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
-	steps, err := Play(context.Background(), parse(t, "name: x\nsteps:\n  - request: GET /"), target, 10*time.Second, trace.NewKey())
+	played, err := Play(context.Background(), parse(t, "name: x\nsteps:\n  - request: GET /"), target, silent{}, 10*time.Second, trace.NewKey())
 	if err != nil {
 		t.Fatal(err)
 	}
+	steps := played.Steps
 	if steps[0].Error == "" || steps[0].Response != nil {
 		t.Errorf("step = %+v", steps[0])
 	}
@@ -141,14 +180,14 @@ func TestPlayLimits(t *testing.T) {
 	defer close(release)
 	s := parse(t, "name: x\nsteps:\n  - request: GET /")
 
-	steps, err := Play(context.Background(), s, target, 50*time.Millisecond, trace.NewKey())
-	if err != nil || !strings.Contains(steps[0].Error, "limit of 50ms") {
-		t.Errorf("slow step = %+v, %v", steps, err)
+	played, err := Play(context.Background(), s, target, silent{}, 50*time.Millisecond, trace.NewKey())
+	if err != nil || !strings.Contains(played.Steps[0].Error, "limit of 50ms") {
+		t.Errorf("slow step = %+v, %v", played, err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if _, err := Play(ctx, s, target, time.Minute, trace.NewKey()); err == nil {
+	if _, err := Play(ctx, s, target, silent{}, time.Minute, trace.NewKey()); err == nil {
 		t.Error("a cancelled run must return an error, not a failed step")
 	}
 }

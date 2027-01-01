@@ -32,11 +32,38 @@ limits: { memory: 512m }
 	}
 }
 
+func TestStubs(t *testing.T) {
+	c, err := Parse([]byte(`
+version: 1
+app: { port: 80 }
+outbound:
+  - match: POST https://api.stripe.com/v1/charges
+    respond: { status: 201, json: { id: ch_test }, headers: { x-request-id: r1 } }
+  - match: GET http://payments:3000/health
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubs, err := c.Stubs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := stubs[0]; s.Status != 201 || string(s.Body) != `{"id":"ch_test"}` || s.Headers["Content-Type"] != "application/json" || s.Headers["X-Request-Id"] != "r1" {
+		t.Errorf("first stub = %+v", s)
+	}
+	if s := stubs[1]; s.Status != 200 || s.Port != 3000 || len(s.Body) != 0 {
+		t.Errorf("second stub = %+v", s)
+	}
+}
+
 func TestParseRejects(t *testing.T) {
 	cases := map[string]struct{ yaml, want string }{
 		"unknown key":      {"version: 1\napp: { port: 80, prot: 81 }", "prot"},
 		"planned key":      {"version: 1\napp: { port: 80 }\nservices: { db: {} }", "services is not supported yet"},
 		"planned app key":  {"version: 1\napp: { port: 80, migrate: make db }", "app.migrate is not supported yet"},
+		"bad match":        {"version: 1\napp: { port: 80 }\noutbound: [{ match: api.test }]", "outbound 1: match"},
+		"two bodies":       {"version: 1\napp: { port: 80 }\noutbound: [{ match: GET http://a.test/, respond: { json: {}, text: a } }]", "not both"},
+		"gateway port":     {"version: 1\napp: { port: 80 }\noutbound: [{ match: GET http://a.test:53/ }]", "used by the gateway"},
 		"wrong version":    {"version: 2\napp: { port: 80 }", "version is 2"},
 		"no port":          {"version: 1", "app.port"},
 		"escaping context": {"version: 1\napp: { port: 80, build: { context: ../other } }", "inside the repository"},

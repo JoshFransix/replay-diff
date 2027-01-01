@@ -17,6 +17,7 @@ func TestTerminal(t *testing.T) {
 	err := Terminal(&b, &compare.Result{
 		Base: "4f2a91c0000", Head: "8be03d70000", Scenarios: 1, Compared: 3,
 		Findings: []finding.Finding{f}, NotTested: []string{"orders, step 4"},
+		Unseen: []string{"GET https://api.test/ has no stub and got a 502, on both sides"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -33,6 +34,9 @@ func TestTerminal(t *testing.T) {
 
 Not tested
 - orders, step 4
+
+Outside calls we could not answer or read
+- GET https://api.test/ has no stub and got a 502, on both sides
 `
 	if b.String() != want {
 		t.Errorf("got\n%s\nwant\n%s", b.String(), want)

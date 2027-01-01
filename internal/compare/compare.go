@@ -14,6 +14,8 @@ type Result struct {
 	Compared   int
 	Findings   []finding.Finding
 	NotTested  []string
+	// Unseen lists traffic to other services that we could not answer or read.
+	Unseen []string
 }
 
 // Traces compares two recorded sides. An error means the base side cannot serve as a
@@ -34,6 +36,9 @@ func Traces(base, head *trace.Trace) (*Result, error) {
 			Type: finding.NoStart, Level: finding.High,
 			Message: "the app no longer starts: " + f.Reason, Before: "started", After: f.Logs,
 		})
+		for _, name := range f.NotPlayed {
+			r.NotTested = append(r.NotTested, name+": not played, the head app did not start")
+		}
 	}
 	for _, b := range base.Steps {
 		scenarios[b.Scenario] = true
@@ -68,6 +73,7 @@ func Traces(base, head *trace.Trace) (*Result, error) {
 		return nil, errors.New("no step could be compared, every step failed on both sides")
 	}
 	r.Scenarios = len(scenarios)
+	r.Unseen = unseen(base, head)
 	r.Findings = finding.Group(found)
 	return r, nil
 }

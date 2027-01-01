@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/JoshFransix/replay-diff/internal/gateway"
 	"github.com/JoshFransix/replay-diff/internal/trace"
 )
 
@@ -25,6 +26,16 @@ const maxBody = 32 << 20
 type Target struct {
 	Addr string
 	Port int
+}
+
+// Recorder returns what the app did towards the outside since it was last asked.
+type Recorder interface {
+	Drain(context.Context) (gateway.Activity, error)
+}
+
+type Result struct {
+	Startup trace.Startup
+	Steps   []trace.Step
 }
 
 func (t Target) Client() *http.Client {
@@ -52,11 +63,16 @@ type exchange struct {
 	err           error
 	skippedReason string
 	duration      time.Duration
+	activity      gateway.Activity
 }
 
 // Play runs one scenario against one side. A step that fails is part of the result.
-// The error is only set when ctx itself ended.
-func Play(ctx context.Context, s Scenario, target Target, limit time.Duration, key []byte) ([]trace.Step, error) {
+// The error means the run cannot go on: ctx ended or the record could not be read.
+func Play(ctx context.Context, s Scenario, target Target, rec Recorder, limit time.Duration, key []byte) (*Result, error) {
+	startup, err := rec.Drain(ctx)
+	if err != nil {
+		return nil, err
+	}
 	scenarioCtx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	client := target.Client()
@@ -73,6 +89,9 @@ func Play(ctx context.Context, s Scenario, target Target, limit time.Duration, k
 		}
 		x := send(scenarioCtx, client, target, step, saved)
 		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if x.activity, err = rec.Drain(ctx); err != nil {
 			return nil, err
 		}
 		if errors.Is(x.err, context.DeadlineExceeded) {
@@ -96,11 +115,14 @@ func Play(ctx context.Context, s Scenario, target Target, limit time.Duration, k
 		exchanges[i] = x
 	}
 
-	steps := make([]trace.Step, len(exchanges))
-	for i, x := range exchanges {
-		steps[i] = x.record(s.Name, i+1, s.Steps[i], scrub)
+	out := &Result{
+		Startup: trace.Startup{Scenario: s.Name, Outside: trace.NewOutside(startup, scrub)},
+		Steps:   make([]trace.Step, len(exchanges)),
 	}
-	return steps, nil
+	for i, x := range exchanges {
+		out.Steps[i] = x.record(s.Name, i+1, s.Steps[i], scrub)
+	}
+	return out, nil
 }
 
 func save(x exchange, path jsonPath) (any, error) {
@@ -169,6 +191,7 @@ func (x exchange) record(scenario string, index int, step Step, s *trace.Scrubbe
 		Name:       step.method + " " + step.path,
 		Skipped:    x.skippedReason,
 		DurationMS: x.duration.Milliseconds(),
+		Outside:    trace.NewOutside(x.activity, s),
 		Request: trace.Request{
 			Method:  x.method,
 			Path:    s.Text(x.path),

@@ -38,6 +38,12 @@ func Terminal(w io.Writer, r *compare.Result) error {
 			fmt.Fprintf(&b, "- %s\n", clean(n))
 		}
 	}
+	if len(r.Unseen) > 0 {
+		b.WriteString("\nOutside calls we could not answer or read\n")
+		for _, n := range r.Unseen {
+			fmt.Fprintf(&b, "- %s\n", clean(n))
+		}
+	}
 	_, err := io.WriteString(w, b.String())
 	return err
 }

@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+
+	"github.com/JoshFransix/replay-diff/internal/gateway"
 )
 
 const (
@@ -55,6 +57,16 @@ func command(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		if found {
 			return exitFindings
+		}
+		return exitClean
+	case "gateway":
+		// Started by the engine inside a container, so it is left out of the usage text.
+		if len(args) != 2 {
+			return fail(stderr, errors.New("gateway takes the path of its settings"))
+		}
+		if err := gateway.Run(ctx, args[1]); err != nil {
+			fmt.Fprintln(stderr, "gateway:", err)
+			return exitFailed
 		}
 		return exitClean
 	case "help", "-h", "--help":
