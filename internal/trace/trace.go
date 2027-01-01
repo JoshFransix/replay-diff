@@ -32,6 +32,8 @@ type Run struct {
 	Schema int    `json:"schema"`
 	Side   string `json:"side"`
 	Commit string `json:"commit"`
+	// Background is the work this side does when nobody asks for anything.
+	Background []string `json:"background,omitempty"`
 }
 
 // StartFailure means the app never became ready, so later steps were not played.
@@ -52,6 +54,7 @@ type Startup struct {
 type Outside struct {
 	Calls     []Call          `json:"calls,omitempty"`
 	Queries   []gateway.Query `json:"queries,omitempty"`
+	Mails     []Mail          `json:"mails,omitempty"`
 	Lookups   []string        `json:"lookups,omitempty"`
 	Problems  []string        `json:"problems,omitempty"`
 	Unsettled bool            `json:"unsettled,omitempty"`
@@ -65,6 +68,8 @@ type Call struct {
 	Status  int                 `json:"status,omitempty"`
 	Stubbed bool                `json:"stubbed,omitempty"`
 	Error   string              `json:"error,omitempty"`
+
+	Background bool `json:"background,omitempty"`
 }
 
 func NewOutside(a gateway.Activity, s *Scrubber) Outside {
@@ -73,7 +78,10 @@ func NewOutside(a gateway.Activity, s *Scrubber) Outside {
 		out.Problems = append(out.Problems, s.Text(p))
 	}
 	for _, q := range a.Queries {
-		out.Queries = append(out.Queries, gateway.Query{SQL: s.Text(q.SQL), Rows: q.Rows, Error: s.Text(q.Error)})
+		out.Queries = append(out.Queries, gateway.Query{SQL: s.Text(q.SQL), Rows: q.Rows, Error: s.Text(q.Error), Background: q.Background})
+	}
+	for _, m := range a.Mails {
+		out.Mails = append(out.Mails, newMail(m, s))
 	}
 	for _, name := range a.Lookups {
 		out.Lookups = append(out.Lookups, s.Text(name))
@@ -81,7 +89,7 @@ func NewOutside(a gateway.Activity, s *Scrubber) Outside {
 	for _, c := range a.Calls {
 		out.Calls = append(out.Calls, Call{
 			Method: c.Method, URL: s.Text(c.URL), Headers: s.Headers(c.Headers),
-			Body: NewBody(c.Body, c.Headers.Get("Content-Type"), s), Status: c.Status, Stubbed: c.Stubbed, Error: s.Text(c.Error),
+			Body: NewBody(c.Body, c.Headers.Get("Content-Type"), s), Status: c.Status, Stubbed: c.Stubbed, Error: s.Text(c.Error), Background: c.Background,
 		})
 	}
 	return out

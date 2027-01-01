@@ -2,7 +2,7 @@
 
 Runs the old and the new version of a web app, sends both the same requests and reports what changed.
 
-It is early. This version compares HTTP responses. It records outbound calls and database queries but does not compare them yet. It does not filter out values that change on every run.
+It is early. This version compares HTTP responses. It records outbound calls, emails and database queries but does not compare them yet. It does not filter out values that change on every run.
 
 ## Run it
 
@@ -60,6 +60,15 @@ The name `db` is the host the app connects to. Name, user and password are `app`
 
 The data is prepared once with the old version and copied to the new one. Then the new version's migrations run over it, so `migrate` has to be safe to run again, as it is in a deployment. The new version's own seeder is not tested.
 
+Mail sent to any host on port 25, 465, 587, 1025 or 2525 is recorded and never delivered. If the app uses another port, add a service:
+
+```yaml
+services:
+  mail: { engine: smtp, port: 3025 }
+```
+
+Before the first scenario the app is watched for 3 seconds. What it does in that time, such as polling a queue, is treated as background work and listed in the report. Set `limits.idle` higher if it polls less often.
+
 Then compare your branch with the commit it started from:
 
 ```
@@ -70,7 +79,7 @@ The exit code is 0 when nothing at or above the chosen level changed, 1 when som
 
 ## Limits
 
-- The app needs a Dockerfile. PostgreSQL is the only service so far.
+- The app needs a Dockerfile. PostgreSQL and mail are the only services so far.
 - Request bodies are JSON. Forms and file uploads are not supported.
 - Response headers are recorded but only the content type is compared.
 - Query texts are recorded without the values bound to them.

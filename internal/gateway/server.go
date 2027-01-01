@@ -31,6 +31,12 @@ type Config struct {
 	App string `json:"app"`
 	// Postgres is nil when the app has no database.
 	Postgres *Postgres `json:"postgres,omitempty"`
+	// MailPorts are extra ports to take mail on.
+	MailPorts []int `json:"mail_ports,omitempty"`
+	// Services are the names the app knows our services by.
+	Services []string `json:"services,omitempty"`
+	// Background is what an earlier start of the same side learned.
+	Background []string `json:"background,omitempty"`
 	// Token keeps the app from reading or clearing the record. It can reach the
 	// control port, because both sit on the same network.
 	Token string `json:"token"`
@@ -57,9 +63,9 @@ func Run(ctx context.Context, path string) error {
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	rec := &recorder{}
-	if c.Postgres != nil {
-		rec.own = []string{c.Postgres.Name}
+	rec := &recorder{own: c.Services, background: map[string]bool{}}
+	for _, key := range c.Background {
+		rec.background[key] = true
 	}
 	var wg sync.WaitGroup
 	start := func(name string, serve func() error) {
@@ -86,6 +92,15 @@ func Run(ctx context.Context, path string) error {
 			l = newTLSListener(l, certs, rec)
 		}
 		start(fmt.Sprintf("port %d", port), func() error { return outbound{scheme, c.Stubs, rec}.serve(ctx, l) })
+	}
+
+	for _, port := range MailPorts(ports, c.MailPorts) {
+		l, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+		if err != nil {
+			return err
+		}
+		context.AfterFunc(ctx, func() { l.Close() })
+		start(fmt.Sprintf("mail port %d", port), func() error { return smtpServer{certs, rec, port == smtpsPort}.serve(l) })
 	}
 
 	if c.Postgres != nil {
@@ -125,15 +140,23 @@ func Run(ctx context.Context, path string) error {
 func controlHandler(token string, rec *recorder) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ready", func(http.ResponseWriter, *http.Request) {})
-	mux.HandleFunc("POST /drain", func(w http.ResponseWriter, r *http.Request) {
-		quiet, errQuiet := time.ParseDuration(r.FormValue("quiet"))
-		limit, errLimit := time.ParseDuration(r.FormValue("limit"))
-		if err := errors.Join(errQuiet, errLimit); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
+	answer := func(w http.ResponseWriter, r *http.Request, names []string, do func([]time.Duration) any) {
+		times := make([]time.Duration, len(names))
+		for i, name := range names {
+			var err error
+			if times[i], err = time.ParseDuration(r.FormValue(name)); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(rec.drain(r.Context(), quiet, limit))
+		json.NewEncoder(w).Encode(do(times))
+	}
+	mux.HandleFunc("POST /drain", func(w http.ResponseWriter, r *http.Request) {
+		answer(w, r, []string{"quiet", "limit"}, func(d []time.Duration) any { return rec.drain(r.Context(), d[0], d[1]) })
+	})
+	mux.HandleFunc("POST /learn", func(w http.ResponseWriter, r *http.Request) {
+		answer(w, r, []string{"quiet", "limit", "watch"}, func(d []time.Duration) any { return rec.learn(r.Context(), d[0], d[1], d[2]) })
 	})
 	want := []byte("Bearer " + token)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

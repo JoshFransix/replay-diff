@@ -44,6 +44,12 @@ func Terminal(w io.Writer, r *compare.Result) error {
 			fmt.Fprintf(&b, "- %s\n", clean(n))
 		}
 	}
+	if len(r.Background) > 0 {
+		b.WriteString("\nBackground work, left out of the comparison\n")
+		for _, n := range r.Background {
+			fmt.Fprintf(&b, "- %s\n", clean(n))
+		}
+	}
 	_, err := io.WriteString(w, b.String())
 	return err
 }

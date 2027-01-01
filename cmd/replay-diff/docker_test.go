@@ -247,7 +247,9 @@ func TestAppReachesOnlyTheGateway(t *testing.T) {
 func queries(s trace.Step) map[string]int {
 	count := map[string]int{}
 	for _, q := range s.Outside.Queries {
-		count[q.SQL]++
+		if !q.Background {
+			count[q.SQL]++
+		}
 	}
 	return count
 }
@@ -271,6 +273,9 @@ func TestPostgresSameCommit(t *testing.T) {
 					t.Errorf("output does not mention %q", want)
 				}
 			}
+			if !strings.Contains(out, "- select id from jobs where due < ? order by id") {
+				t.Error("the polling query was not recognised as background work")
+			}
 			if strings.Contains(out, "could not answer or read") {
 				t.Error("the recorder had a problem")
 			}
@@ -281,6 +286,9 @@ func TestPostgresSameCommit(t *testing.T) {
 			}
 			if got := queries(steps[1]); got["insert into audit (note) values ('order placed')"] != 1 || len(got) != 2 {
 				t.Errorf("order queries, one of them after the response = %v", got)
+			}
+			if mails := steps[1].Outside.Mails; len(mails) != 1 || mails[0].Subject != "Order 1 confirmed" || fmt.Sprint(mails[0].To) != "[ana@example.test]" || len(mails[0].Parts) != 2 {
+				t.Errorf("mails = %+v", mails)
 			}
 			if got := fmt.Sprint(steps[2].Response.Body.JSON); got != "map[statement_timeout:7s]" {
 				t.Errorf("database settings were lost in the reset: %s", got)

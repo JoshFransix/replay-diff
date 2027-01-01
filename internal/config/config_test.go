@@ -49,6 +49,20 @@ func TestDatabase(t *testing.T) {
 	}
 }
 
+func TestMailNextToDatabase(t *testing.T) {
+	c, err := Parse([]byte("version: 1\napp: { port: 80 }\nservices: { mail: { engine: smtp, port: 3025 }, db: { engine: postgres, version: 17 } }"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := c.Database()
+	if err != nil || db.Host != "db" {
+		t.Errorf("database = %+v, %v", db, err)
+	}
+	if ports, err := c.MailPorts(); err != nil || len(ports) != 1 || ports[0] != 3025 {
+		t.Errorf("ports = %v, %v", ports, err)
+	}
+}
+
 func TestStubs(t *testing.T) {
 	c, err := Parse([]byte(`
 version: 1
@@ -78,6 +92,8 @@ func TestParseRejects(t *testing.T) {
 		"unknown key":      {"version: 1\napp: { port: 80, prot: 81 }", "prot"},
 		"planned key":      {"version: 1\napp: { port: 80 }\nworkers: []", "workers is not supported yet"},
 		"other engine":     {"version: 1\napp: { port: 80 }\nservices: { cache: { engine: redis } }", "not supported yet"},
+		"two databases":    {"version: 1\napp: { port: 80 }\nservices: { a: { engine: postgres, version: 17 }, b: { engine: postgres, version: 17 } }", "only one database"},
+		"mail on web port": {"version: 1\napp: { port: 80 }\nservices: { mail: { engine: smtp, port: 443 } }", "already used"},
 		"old database":     {"version: 1\napp: { port: 80 }\nservices: { db: { engine: postgres, version: 12 } }", "13 is the oldest"},
 		"no version":       {"version: 1\napp: { port: 80 }\nservices: { db: { engine: postgres } }", "needs a version"},
 		"reserved name":    {"version: 1\napp: { port: 80 }\nservices: { db: { engine: postgres, version: 17, name: postgres } }", "used for other work"},

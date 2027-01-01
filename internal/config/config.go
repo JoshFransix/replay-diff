@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,6 +38,7 @@ type Config struct {
 type Service struct {
 	Engine   string `yaml:"engine"`
 	Version  string `yaml:"version"`
+	Port     int    `yaml:"port"`
 	Image    string `yaml:"image"`
 	Name     string `yaml:"name"`
 	User     string `yaml:"user"`
@@ -91,6 +94,9 @@ type Limits struct {
 	// A step is finished once the app did nothing for Quiet. Settle caps the wait.
 	Quiet  time.Duration `yaml:"quiet"`
 	Settle time.Duration `yaml:"settle"`
+	// Idle is how long the app is watched before the first scenario to learn what it
+	// does on its own. Zero turns that off.
+	Idle time.Duration `yaml:"idle"`
 }
 
 type Bytes int64
@@ -134,7 +140,7 @@ func Parse(raw []byte) (*Config, error) {
 			Build: Build{Context: ".", Dockerfile: "Dockerfile"},
 			Ready: Ready{Path: "/", Timeout: 60 * time.Second},
 		},
-		Limits: Limits{Scenario: 60 * time.Second, Run: 15 * time.Minute, Memory: 2 << 30, Quiet: 250 * time.Millisecond, Settle: 10 * time.Second},
+		Limits: Limits{Scenario: 60 * time.Second, Run: 15 * time.Minute, Memory: 2 << 30, Quiet: 250 * time.Millisecond, Settle: 10 * time.Second, Idle: 3 * time.Second},
 	}
 	if err := yaml.NewDecoder(bytes.NewReader(raw), yaml.Strict()).Decode(c); err != nil {
 		return nil, err
@@ -177,7 +183,19 @@ func (c *Config) validate() error {
 	if c.Limits.Quiet <= 0 || c.Limits.Settle < c.Limits.Quiet {
 		return errors.New("limits.quiet must be above zero and limits.settle at least as long")
 	}
+	if c.Limits.Idle < 0 {
+		return errors.New("limits.idle cannot be negative")
+	}
+	for host := range c.Services {
+		if !hostName.MatchString(host) || host == "app" || host == "localhost" {
+			return fmt.Errorf("services.%s cannot be used as a host name", host)
+		}
+	}
 	db, err := c.Database()
+	if err != nil {
+		return err
+	}
+	mail, err := c.MailPorts()
 	if err != nil {
 		return err
 	}
@@ -195,7 +213,29 @@ func (c *Config) validate() error {
 	if _, taken := ports[gateway.PostgresPort]; taken && db != nil {
 		return fmt.Errorf("outbound port %d is used by the database", gateway.PostgresPort)
 	}
+	for _, p := range mail {
+		if _, taken := ports[p]; taken || p == gateway.EntryPort || p == gateway.ControlPort || p == gateway.PostgresPort {
+			return fmt.Errorf("mail port %d is already used for something else", p)
+		}
+	}
 	return nil
+}
+
+// MailPorts returns the ports of mail services that set one. The usual mail ports are
+// always open.
+func (c *Config) MailPorts() ([]int, error) {
+	var ports []int
+	for host, s := range c.Services {
+		if s.Engine != "smtp" || s.Port == 0 {
+			continue
+		}
+		if s.Port < 1 || s.Port > 65535 {
+			return nil, fmt.Errorf("services.%s.port %d is not valid", host, s.Port)
+		}
+		ports = append(ports, s.Port)
+	}
+	slices.Sort(ports)
+	return slices.Compact(ports), nil
 }
 
 var (
@@ -206,16 +246,20 @@ var (
 
 // Database returns nil when the app has none.
 func (c *Config) Database() (*Database, error) {
-	if len(c.Services) > 1 {
-		return nil, errors.New("services can hold one database for now, other services are not supported yet")
-	}
-	for host, s := range c.Services {
-		at := "services." + host
-		if s.Engine != "postgres" {
-			return nil, fmt.Errorf("%s.engine %q is not supported yet, only postgres is", at, s.Engine)
+	var found *Database
+	for _, host := range slices.Sorted(maps.Keys(c.Services)) {
+		s, at := c.Services[host], "services."+host
+		if s.Engine == "smtp" {
+			continue
 		}
-		if !hostName.MatchString(host) || host == "app" || host == "localhost" {
-			return nil, fmt.Errorf("%s cannot be used as a host name", at)
+		if s.Engine != "postgres" {
+			return nil, fmt.Errorf("%s.engine %q is not supported yet, use postgres or smtp", at, s.Engine)
+		}
+		if found != nil {
+			return nil, fmt.Errorf("%s: only one database is supported for now", at)
+		}
+		if s.Port != 0 {
+			return nil, fmt.Errorf("%s.port cannot be set, the database is always on %d", at, gateway.PostgresPort)
 		}
 		db := Database{Host: host, Image: s.Image, Name: s.Name, User: s.User, Password: s.Password}
 		if db.Image == "" {
@@ -240,9 +284,9 @@ func (c *Config) Database() (*Database, error) {
 		if !identifier.MatchString(db.Name) || !identifier.MatchString(db.User) {
 			return nil, fmt.Errorf("%s: name and user may only use lowercase letters, digits and underscores", at)
 		}
-		return &db, nil
+		found = &db
 	}
-	return nil, nil
+	return found, nil
 }
 
 func (c *Config) Stubs() ([]gateway.Stub, error) {

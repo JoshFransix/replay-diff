@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"reflect"
@@ -162,6 +163,18 @@ func TestPostgresCloses(t *testing.T) {
 	}
 }
 
+// Batch imports send many messages before they read an answer.
+func TestManyWaitingMessagesStayFast(t *testing.T) {
+	s := signedIn(&recorder{})
+	start := time.Now()
+	for in := bytes.Repeat(sync_, 200_000); len(in) > 0; in = in[1:] {
+		s.fromApp(in[:1])
+		if time.Since(start) > 20*time.Second {
+			t.Fatalf("%d bytes still unread after %s", len(in), time.Since(start))
+		}
+	}
+}
+
 func TestFramerDropsWhatItDoesNotNeed(t *testing.T) {
 	var f framer
 	big := msg('Q', strings.Repeat("x", 3*maxSQL))
@@ -288,6 +301,48 @@ func TestPostgresProxy(t *testing.T) {
 				t.Errorf("activity = %+v", a)
 			}
 		})
+	}
+}
+
+func TestLearnFindsBackgroundWork(t *testing.T) {
+	rec := &recorder{}
+	s := signedIn(rec)
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	poll := func(n int) {
+		s.fromApp(msg('Q', z(fmt.Sprintf("select * from jobs where due < %d", n))))
+		s.fromDB(append(done("SELECT 0"), idle...))
+	}
+	rec.query(Query{SQL: "select settings"})
+	go func() {
+		defer close(stopped)
+		for n := 0; ; n++ {
+			select {
+			case <-stop:
+				return
+			case <-time.After(5 * time.Millisecond):
+				poll(n)
+			}
+		}
+	}()
+	keys := rec.learn(context.Background(), 30*time.Millisecond, 60*time.Millisecond, 60*time.Millisecond)
+	if want := []string{"select * from jobs where due < ?"}; !reflect.DeepEqual(keys, want) {
+		t.Errorf("learned %q", keys)
+	}
+	rec.query(Query{SQL: "select real work"})
+	a := rec.drain(context.Background(), 30*time.Millisecond, 2*time.Second)
+	close(stop)
+	<-stopped
+	if a.Unsettled {
+		t.Error("polling still keeps the app busy")
+	}
+	var real []string
+	for _, q := range a.Queries {
+		if !q.Background {
+			real = append(real, q.SQL)
+		}
+	}
+	if want := []string{"select settings", "select real work"}; !reflect.DeepEqual(real, want) {
+		t.Errorf("not background: %q", real)
 	}
 }
 

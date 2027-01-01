@@ -61,6 +61,9 @@ type pgItem struct {
 	portal *pgPortal
 	rows   int64
 	err    string
+	// counts is false for background queries and for messages that run nothing. Those
+	// do not hold up a step.
+	counts bool
 }
 
 // pgSession follows one connection. It works on copies of the bytes, so a mistake here
@@ -73,6 +76,7 @@ type pgSession struct {
 	statements map[string]string
 	portals    map[string]*pgPortal
 	pending    []pgItem
+	counting   int // how many of pending hold up the step
 	signedIn   bool
 	refusal    string
 	busy       bool
@@ -111,7 +115,7 @@ func (s *pgSession) follow(f *framer, p []byte, emit func(byte, []byte)) {
 		s.pending = nil
 		s.rec.problem("a PostgreSQL connection could not be read, its later queries are missing from the record")
 	}
-	s.setBusy(!s.stopped && (!s.signedIn || len(s.pending) > 0))
+	s.setBusy(!s.stopped && (!s.signedIn || s.counting > 0))
 }
 
 func (s *pgSession) appMessage(kind byte, body []byte) {
@@ -150,6 +154,10 @@ func (s *pgSession) appMessage(kind byte, body []byte) {
 	default:
 		return
 	}
+	item.counts = kind == 'F' || item.sql != "" && !s.rec.isBackground(queryKey(item.sql))
+	if item.counts {
+		s.counting++
+	}
 	s.pending = append(s.pending, item)
 }
 
@@ -182,9 +190,18 @@ func (s *pgSession) front() *pgItem {
 	return &s.pending[0]
 }
 
+func (s *pgSession) pop() pgItem {
+	i := s.pending[0]
+	s.pending = s.pending[1:]
+	if i.counts {
+		s.counting--
+	}
+	return i
+}
+
 func (s *pgSession) answered(kind byte) {
 	if i := s.front(); i != nil && i.kind == kind {
-		s.pending = s.pending[1:]
+		s.pop()
 	}
 }
 
@@ -203,7 +220,7 @@ func (s *pgSession) executed(rows int64) {
 			i.portal.ran = true
 			s.rec.query(Query{SQL: i.sql, Rows: rows})
 		}
-		s.pending = s.pending[1:]
+		s.pop()
 	}
 }
 
@@ -233,8 +250,7 @@ func (s *pgSession) ready() {
 		return
 	}
 	for len(s.pending) > 0 {
-		i := s.pending[0]
-		s.pending = s.pending[1:]
+		i := s.pop()
 		if i.kind == 'Q' {
 			s.rec.query(Query{SQL: i.sql, Rows: i.rows, Error: i.err})
 		}
