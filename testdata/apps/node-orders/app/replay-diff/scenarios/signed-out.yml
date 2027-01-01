@@ -1,0 +1,3 @@
+name: signed out visitor is refused
+steps:
+  - request: GET /api/orders/1

@@ -1,0 +1,11 @@
+name: customer places an order
+steps:
+  - request: POST /api/login
+    json: { email: "ana@example.test", password: "secret" }
+    save: { token: $.token }
+  - request: POST /api/orders
+    headers: { Authorization: "Bearer {{token}}" }
+    json: { product_id: 1, quantity: 2 }
+    save: { order_id: $.data.id }
+  - request: GET /api/orders/{{order_id}}
+    headers: { Authorization: "Bearer {{token}}" }
