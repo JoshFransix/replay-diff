@@ -2,7 +2,7 @@
 
 Runs the old and the new version of a web app, sends both the same requests and reports what changed.
 
-It is early. This version compares HTTP responses. It records outbound calls, emails and database queries but does not compare them yet. It does not filter out values that change on every run.
+It is early. It does not filter out values that change on every run.
 
 ## Run it
 
@@ -75,13 +75,22 @@ Then compare your branch with the commit it started from:
 replay-diff run --base main
 ```
 
+A report looks like this. It is cut from a run of the PHP shop in `testdata/apps`:
+
+```
+1. High. POST /orders sends 2 emails to customer1@example.test, it used to send 1
+   Before: "Order 5 confirmed"
+   After: "Order 5 confirmed", "Order 5 confirmed"
+   Scenario: customer orders and looks at the list, step 1
+```
+
 The exit code is 0 when nothing at or above the chosen level changed, 1 when something did, and 2 when the run itself failed.
 
 ## Limits
 
 - The app needs a Dockerfile. PostgreSQL and mail are the only services so far.
 - Request bodies are JSON. Forms and file uploads are not supported.
-- Response headers are recorded but only the content type is compared.
+- Response headers are recorded but only the content type is compared. Headers of outbound calls are not compared either.
 - Query texts are recorded without the values bound to them.
 - Saved text values of 8 characters or more, cookies and authorization headers are hidden in the traces. Everything else is recorded as is, so use test data.
 - Apps that accept only their own certificates cannot be recorded. The report says when that happens.
